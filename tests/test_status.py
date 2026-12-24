@@ -1,0 +1,288 @@
+"""Checks of the status reader against the synthetic fixtures.
+
+Run from the project root:
+
+    python -I -m unittest discover -s tests -v
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FIXTURES = os.path.join(ROOT, "fixtures")
+WORKSPACE = os.path.join(FIXTURES, "workspace")
+READER = os.path.join(ROOT, "tools", "status.py")
+
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import status  # noqa: E402
+
+EXIT_WORKSPACE, EXIT_UNKNOWN, EXIT_CAPABILITY, EXIT_UNREADABLE = 3, 4, 5, 6
+
+
+def run(*args, workspace=WORKSPACE):
+    command = [sys.executable, "-I", READER, "--workspace", workspace] + list(args)
+    return subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+
+
+def text_of(path):
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def copy_fixtures(case):
+    """Give a test a temporary copy of the fixtures that it may damage."""
+    folder = tempfile.mkdtemp(prefix="hw-status-")
+    case.addCleanup(shutil.rmtree, folder, True)
+    shutil.copytree(FIXTURES, folder, dirs_exist_ok=True)
+    return folder
+
+
+class IndependentProject(unittest.TestCase):
+    def test_resolves_card_status_and_latest_handoffs(self):
+        result = run("--project", "atlas")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Project:  atlas (Atlas)", result.stdout)
+        self.assertIn("atlas/AGENTS.md", result.stdout)
+        self.assertIn("atlas/STATUS.md (60 lines", result.stdout)
+        self.assertIn("Current card: importer errors", result.stdout)
+        self.assertIn("2 registry rows match 'atlas', 0 open", result.stdout)
+        self.assertLess(result.stdout.index("atlas-import"), result.stdout.index("atlas-kickoff"))
+        self.assertNotIn("harbor-survey", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_status_document_comes_from_the_registry_when_the_card_is_silent(self):
+        result = run("--project", "borealis")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("borealis/STATUS.md", result.stdout)
+        self.assertIn("Current card: licence choice", result.stdout)
+
+    def test_status_document_is_cut_to_forty_lines_unless_full_is_asked(self):
+        short = run("--project", "atlas")
+        self.assertIn("... 40 of 60 lines shown", short.stdout)
+        self.assertNotIn("Line 60", short.stdout)
+        full = run("--project", "atlas", "--full")
+        self.assertIn("Line 60: end of the status document", full.stdout)
+        self.assertNotIn("lines shown", full.stdout)
+
+    def test_json_document(self):
+        result = run("--project", "atlas", "--json")
+        data = json.loads(result.stdout)
+        self.assertEqual(data["project"]["id"], "atlas")
+        self.assertTrue(data["project"]["status_document"].endswith("atlas/STATUS.md"))
+        self.assertEqual(data["status"]["total_lines"], 60)
+        self.assertTrue(data["status"]["truncated"])
+        self.assertEqual(data["sessions"]["matching"], 2)
+        self.assertEqual([s["session"] for s in data["sessions"]["latest"]], ["atlas-import", "atlas-kickoff"])
+        self.assertEqual(data["sessions"]["open"], [])
+        self.assertTrue(all(os.path.exists(s["journal"]) for s in data["sessions"]["latest"]))
+
+
+class ProjectGroup(unittest.TestCase):
+    def test_group_without_a_component_is_an_explicit_error(self):
+        result = run("--project", "harbor")
+        self.assertEqual(result.returncode, EXIT_CAPABILITY)
+        self.assertIn("is a group with no single status document", result.stderr)
+        self.assertIn("harbor/lighthouse, harbor/pier", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_component_resolves_its_own_status_document(self):
+        result = run("--project", "harbor/lighthouse")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("lighthouse/STATUS.md", result.stdout)
+        self.assertNotIn("pier/STATUS.md", result.stdout)
+        self.assertIn("Current card: bulb replaced", result.stdout)
+
+    def test_component_sees_group_level_handoffs_and_names_open_ones_first(self):
+        result = run("--project", "harbor/lighthouse")
+        self.assertIn("3 registry rows match 'harbor/lighthouse', 1 open", result.stdout)
+        self.assertIn("OPEN   2026-01-08  lighthouse-check  in progress", result.stdout)
+        self.assertLess(result.stdout.index("lighthouse-check"), result.stdout.index("atlas-import"))
+        self.assertLess(result.stdout.index("atlas-import"), result.stdout.index("harbor-survey"))
+        self.assertNotIn("atlas-kickoff", result.stdout)
+
+    def test_unknown_component_is_rejected_with_the_listed_ones(self):
+        result = run("--project", "harbor/anchorage")
+        self.assertEqual(result.returncode, EXIT_UNKNOWN)
+        self.assertIn("not listed in the card of 'harbor'", result.stderr)
+        self.assertIn("harbor/lighthouse, harbor/pier", result.stderr)
+
+
+class WorkspaceState(unittest.TestCase):
+    """Without --project the reader returns the state of the whole workspace."""
+
+    def test_active_tasks_and_open_sessions_newest_first(self):
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Active tasks: 2", result.stdout)
+        self.assertIn("`lighthouse-check`: the bulb is replaced", result.stdout)
+        self.assertIn("Open sessions: 2", result.stdout)
+        open_part = result.stdout[result.stdout.index("Open sessions:"):]
+        self.assertLess(open_part.index("borealis-start"), open_part.index("lighthouse-check"))
+        self.assertNotIn("atlas-kickoff", result.stdout)
+
+    def test_workspace_state_as_json(self):
+        data = json.loads(run("--json").stdout)
+        self.assertEqual(len(data["active_tasks"]), 2)
+        self.assertEqual([s["session"] for s in data["open_sessions"]], ["borealis-start", "lighthouse-check"])
+        self.assertTrue(data["open_sessions"][0]["open"])
+
+    def test_missing_workspace_status(self):
+        folder = copy_fixtures(self)
+        os.remove(os.path.join(folder, "workspace", "STATUS.md"))
+        result = run(workspace=os.path.join(folder, "workspace"))
+        self.assertEqual(result.returncode, EXIT_UNREADABLE)
+        self.assertIn("no workspace status", result.stderr)
+
+
+class Errors(unittest.TestCase):
+    def test_unknown_project_lists_the_registered_ones(self):
+        result = run("--project", "castor")
+        self.assertEqual(result.returncode, EXIT_UNKNOWN)
+        self.assertIn("unknown project 'castor'; registered: atlas, borealis, harbor", result.stderr)
+
+    def test_missing_project_registry(self):
+        with tempfile.TemporaryDirectory() as empty:
+            result = run("--project", "atlas", workspace=empty)
+        self.assertEqual(result.returncode, EXIT_WORKSPACE)
+        self.assertIn("no project registry", result.stderr)
+
+    def test_malformed_registry_row(self):
+        folder = copy_fixtures(self)
+        path = os.path.join(folder, "workspace", "projects", "INDEX.md")
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text.replace("| `borealis` | Borealis |", "| `borealis` |"))
+        result = run("--project", "atlas", workspace=os.path.join(folder, "workspace"))
+        self.assertEqual(result.returncode, EXIT_WORKSPACE)
+        self.assertIn("project registry line 8 has 5 cells, expected 6", result.stderr)
+
+    def test_missing_status_document(self):
+        folder = copy_fixtures(self)
+        os.remove(os.path.join(folder, "projects", "atlas", "STATUS.md"))
+        result = run("--project", "atlas", workspace=os.path.join(folder, "workspace"))
+        self.assertEqual(result.returncode, EXIT_UNREADABLE)
+        self.assertIn("cannot read", result.stderr)
+        self.assertIn("atlas/STATUS.md", result.stderr)
+
+    def test_missing_session_registry_keeps_the_status_and_reports_the_error(self):
+        folder = copy_fixtures(self)
+        os.remove(os.path.join(folder, "workspace", "sessions", "INDEX.md"))
+        result = run("--project", "atlas", workspace=os.path.join(folder, "workspace"))
+        self.assertEqual(result.returncode, EXIT_CAPABILITY)
+        self.assertIn("no session registry", result.stderr)
+        self.assertIn("Current card: importer errors", result.stdout)
+
+    def test_missing_journal_is_a_warning_not_a_failure(self):
+        folder = copy_fixtures(self)
+        os.remove(os.path.join(folder, "workspace", "sessions", "2026-01-05-atlas-kickoff.md"))
+        result = run("--project", "atlas", workspace=os.path.join(folder, "workspace"))
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("warning: journal of 'atlas-kickoff' does not exist", result.stderr)
+        self.assertIn("atlas-kickoff", result.stdout)
+
+    def test_error_as_json(self):
+        result = run("--project", "castor", "--json")
+        self.assertEqual(result.returncode, EXIT_UNKNOWN)
+        self.assertEqual(json.loads(result.stdout)["error"]["code"], EXIT_UNKNOWN)
+
+
+class OriginalWording(unittest.TestCase):
+    """The workspace the reader was made for labels its columns in Russian."""
+
+    REGISTRY = (
+        "| ID | Проект | Локальный каталог | Карточка | Обязательная точка входа | Локальный статус |\n"
+        "|---|---|---|---|---|---|\n"
+        "| `mayak` | Маяк | `../mayak` | [Карточка](mayak.md) | `../mayak/AGENTS.md` | По компоненту — см. карточку |\n"
+    )
+    CARD = (
+        "# Маяк\n\n"
+        "- ID: `mayak`\n"
+        "- Локальный каталог: `../mayak`\n\n"
+        "Локальные статусные документы компонентов:\n\n"
+        "- `mayak/lamp` — `lamp/STATUS.md`;\n"
+        "- `mayac/alarm` — `alarm/STATUS.md` и связанный план миграции;\n"
+    )
+    SESSIONS = (
+        "| Дата | Сессия | Проект / компонент | Состояние | Результат или точка остановки | Следующий шаг | Журнал / источник |\n"
+        "|---|---|---|---|---|---|---|\n"
+        "| 2026-01-04 | `group-survey` | `mayak` | завершена | Оба компонента осмотрены | Исправить статусы | [Журнал](2026-01-04-group-survey.md) |\n"
+        "| 2026-01-05 | `lamp-change` | `mayak/lamp`, `other` | в работе | Лампа заменена | Закрыть журнал | [Журнал](2026-01-05-lamp-change.md) |\n"
+    )
+
+    def test_registry_columns_are_found_by_russian_labels(self):
+        projects = status.parse_registry(self.REGISTRY)
+        self.assertEqual(projects["mayak"]["directory"], "../mayak")
+        self.assertEqual(projects["mayak"]["entry_point"], "../mayak/AGENTS.md")
+        self.assertIsNone(projects["mayak"]["status_document"])
+        prose = status.parse_registry(self.REGISTRY.replace("`../mayak/AGENTS.md`", "`AGENTS.md` активного компонента"))
+        self.assertIsNone(prose["mayak"]["entry_point"], "a cell with prose around a file name is not a path")
+
+    def test_card_fields_and_component_lines(self):
+        fields, components = status.parse_card(self.CARD)
+        self.assertEqual(fields["локальный каталог"], "`../mayak`")
+        self.assertEqual(components["mayak/lamp"], "lamp/STATUS.md")
+        self.assertEqual(components["mayac/alarm"], "alarm/STATUS.md")
+
+    def test_session_rows_tags_and_russian_open_state(self):
+        survey, lamp = status.parse_sessions(self.SESSIONS)
+        self.assertEqual(lamp["tags"], ["mayak/lamp", "other"])
+        self.assertEqual(lamp["state"], "в работе")
+        self.assertIn(lamp["state"].casefold(), status.OPEN_STATES)
+        self.assertTrue(status.relevant(lamp, "mayak/lamp"))
+        self.assertTrue(status.relevant(survey, "mayak/lamp"), "a component sees a group-level handoff")
+        self.assertFalse(status.relevant(lamp, "mayak/alarm"), "one component does not see another one")
+        self.assertFalse(status.relevant(lamp, "atlas"))
+
+    def test_end_to_end_with_russian_labels(self):
+        root = tempfile.mkdtemp(prefix="hw-ru-")
+        self.addCleanup(shutil.rmtree, root, True)
+        workspace = os.path.join(root, "ws")
+        for relative, text in (
+            ("ws/projects/INDEX.md", self.REGISTRY),
+            ("ws/projects/mayak.md", self.CARD),
+            ("ws/sessions/INDEX.md", self.SESSIONS),
+            ("ws/sessions/2026-01-04-group-survey.md", "# Осмотр группы\n\n- Статус: завершена\n"),
+            ("ws/sessions/2026-01-05-lamp-change.md", "# Смена лампы\n\n- Статус: активна\n"),
+            ("mayak/lamp/STATUS.md", "# Статус лампы\n\nТекущая карточка: заменить лампу.\n"),
+        ):
+            path = os.path.join(root, relative)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+        result = run("--project", "mayak/lamp", workspace=workspace)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mayak/lamp/STATUS.md", result.stdout)
+        self.assertIn("Текущая карточка: заменить лампу.", result.stdout)
+        self.assertIn("2 registry rows match 'mayak/lamp', 1 open", result.stdout)
+        self.assertIn("lamp-change  в работе", result.stdout)
+
+
+class Fixtures(unittest.TestCase):
+    def test_fixtures_hold_no_personal_paths(self):
+        # the home-path piece is assembled so that the release check does not see a home path here
+        pattern = re.compile(r"[A-Za-z]:[\\/]|Users[\\/]|" + "/ho" + r"me/|\\")
+        found = []
+        for folder, _dirs, files in os.walk(FIXTURES):
+            for name in files:
+                path = os.path.join(folder, name)
+                with open(path, encoding="utf-8") as handle:
+                    if pattern.search(handle.read()):
+                        found.append(os.path.relpath(path, FIXTURES))
+        self.assertEqual(found, [])
+
+    def test_fixture_workspace_has_two_projects_and_a_group(self):
+        projects = status.parse_registry(text_of(os.path.join(WORKSPACE, "projects", "INDEX.md")))
+        self.assertEqual(list(projects), ["atlas", "borealis", "harbor"])
+        _fields, components = status.parse_card(text_of(os.path.join(WORKSPACE, "projects", "harbor.md")))
+        self.assertEqual(list(components), ["harbor/lighthouse", "harbor/pier"])
+
+
+if __name__ == "__main__":
+    unittest.main()

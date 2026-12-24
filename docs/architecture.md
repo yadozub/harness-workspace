@@ -1,0 +1,67 @@
+# Architecture
+
+## Product boundary
+
+Harness Workspace is a coordination and knowledge layer above independent agent harnesses. The harness executes work. The workspace connects projects, concise session state, and distilled knowledge.
+
+The first version optimizes for a single user on a local machine. The design may later support shared or hosted workspaces, but those modes require separate security and concurrency decisions.
+
+## Information layers
+
+| Layer | Authoritative content | Retention |
+|---|---|---|
+| Harness transcript | Full interaction and tool activity | Owned by the harness |
+| Session registry | Goal, state, stop point, next step, source link | Concise operational history |
+| Project | Local rules, tasks, code, current status | Owned by the project |
+| Knowledge | Verified facts, principles, decisions, reusable practices | Long-lived and reviewed |
+
+Raw transcripts are evidence sources for extraction, not the default loading unit for a new session.
+
+## Components
+
+### Workspace registry
+
+Maps stable project IDs to absolute or user-configured paths, required agent instructions, and local status documents. A project group may define independent component IDs.
+
+### Session registry
+
+Stores one compact record per session. Each record has an ID, project scope, state, short result or stop point, next step, timestamp, and a journal or source link. Parallel sessions own separate records.
+
+### Knowledge index
+
+References small typed knowledge cards. A card records its source, verification, applicability, and supersession where relevant.
+
+### Adapters
+
+An adapter exposes only capabilities it can prove, such as:
+
+- read a local project status document;
+- register a session start;
+- publish a session handoff;
+- list accessible sessions;
+- export a transcript;
+- install or invoke lifecycle hooks.
+
+Missing capabilities are reported explicitly. A filesystem adapter provides the baseline for projects with readable files. Harness-specific adapters may add automation without changing the information model.
+
+## Read path
+
+1. Resolve the project through the registry.
+2. Read the project's current local instructions and status.
+3. Read relevant session handoffs and linked knowledge.
+4. Execute work in the harness and project.
+
+## Write path
+
+1. Update local project state according to project rules.
+2. Write the session's evidence-bearing journal.
+3. Update only that session's registry entry.
+4. Extract durable knowledge with source and verification metadata.
+
+## Concurrency
+
+Session records are independent. Shared indexes need small, re-read-before-write updates initially. If concurrent writers become common, generated indexes or transactional storage can replace hand-maintained tables without changing the card model.
+
+## Open-source constraints
+
+Personal configuration stays outside the public source tree. Tests and documentation use synthetic paths and content. Publication requires an explicit licence decision, a clean-data review, and a reproducible minimal installation path.
