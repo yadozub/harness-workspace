@@ -8,6 +8,10 @@ when the status reader is missing and when its own arguments are wrong.
     python -I tools/hook.py start --workspace <dir> [--session <id>]
     python -I tools/hook.py stop  --workspace <dir> [--session <id>]
 
+``--session -`` serves a harness that passes the event as a JSON document on
+standard input instead of variables: the script then reads the session
+identifier, and the directory of the session (``cwd``), from that document.
+
 ``start`` (SessionStart) injects the state of the workspace: the active tasks
 and the open sessions, as the status reader resolves them. It runs on every
 start of a session, also after a resume or a compaction, and keeps the first
@@ -24,9 +28,10 @@ start for MARKER_DAYS days is removed.
 
 The hook is declared once for a harness and acts only in a session whose
 directory is the workspace or lies inside it. The directory comes from the
-variable a harness injects (``ZCODE_PROJECT_DIR`` or ``CLAUDE_PROJECT_DIR``)
-or from the working directory. In any other session the script ends at once
-and writes nothing.
+variable a harness injects (``ZCODE_PROJECT_DIR`` or ``CLAUDE_PROJECT_DIR``),
+else from the event document on standard input (``--session -``), else from
+the working directory. In any other session the script ends at once and
+writes nothing.
 """
 
 import argparse
@@ -44,13 +49,27 @@ PROJECT_VARIABLES = ("ZCODE_PROJECT_DIR", "CLAUDE_PROJECT_DIR")
 MARKER_DAYS = 30
 
 
-def project_directory():
+def project_directory(stated=""):
     """Return the directory of the calling session and the name of where it was found."""
     for name in PROJECT_VARIABLES:
         value = os.environ.get(name, "")
         if value and not value.startswith("${"):
             return value, name
+    if stated:
+        return stated, "stdin:cwd"
     return os.getcwd(), "cwd"
+
+
+def event_document():
+    """Return the event document a harness passes on standard input, or an empty one."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        text = sys.stdin.buffer.read().decode("utf-8", "replace")
+        document = json.loads(text) if text.strip() else {}
+        return document if isinstance(document, dict) else {}
+    except Exception:
+        return {}
 
 
 def inside(directory, workspace):
@@ -224,12 +243,17 @@ def main(argv=None):
     except Exception:
         pass
     session_id = args.session or ""
+    stated = ""
+    if session_id == "-":  # the event document on standard input describes the session
+        document = event_document()
+        session_id = str(document.get("session_id") or "")
+        stated = str(document.get("cwd") or "")
     if not session_id:
         session_id = next((os.environ[name] for name in SESSION_VARIABLES if os.environ.get(name)), "")
     if session_id.startswith("${"):
         session_id = ""
     workspace = os.path.abspath(args.workspace)
-    project, source = project_directory()
+    project, source = project_directory(stated)
     if not inside(project, workspace):  # a session of another workspace: nothing to remind, nothing to log
         return 0
     try:

@@ -38,8 +38,34 @@ The cost is that the reminder depends on a capability a harness may not grant: a
 
 The alternative was a BSD licence. It differs in wording and in a clause that protects the names of the authors, which an impersonal project does not need. The cost of any permissive licence is that it grants no patent right and gives no warranty; the benefit is a short text that is understood everywhere and lets anybody use, change and redistribute the project.
 
+D10 adds a second file that names a person.
+
 ## D7 — One public repository holds the published project
 
 **2026-12-24.** The published project lives in one public repository, `https://github.com/yadozub/harness-workspace`, on the branch `main`. It holds the product only: scripts, tests, fixtures and documents. The workspace the project was made in stays outside it, because it holds local paths and session journals. A commit and a publication are made only on an explicit instruction.
 
 The cost is that the published documents can lag behind the working tree between instructions. The benefit is one place that anybody can clone, with a clean checkout that passes the tests.
+
+## D8 — The reader is invoked through one skill
+
+**2026-12-24.** The repository ships a skill, `skills/status-reader/SKILL.md`, that both observed harnesses discover from `.agents/skills/` of a workspace. It carries two values filled in at installation: the absolute path of the reader and the folder of the workspace. The template in the repository keeps placeholders.
+
+The alternative was a skill that finds the reader by itself, through a directory variable of a harness or a copy of the script next to the skill. The variable differs between harnesses, and a copy would have to follow every change of the reader. Two lines filled in by hand cost little and work the same way in both harnesses.
+
+## D9 — Working documents stay out of the repository
+
+**2026-12-24.** The working documents of a checkout are not part of the repository: `TASKS.md`, the cards of the work in progress, and `NEXT_STEP.md`, the record of the cards — the active card and, for each closed card, what was run, the result, the manual steps and what was not exercised. Both are ignored by the version control of the project. The repository holds the product only, as D7 says: scripts, tests, fixtures and the documents that explain them. The decision came the same day as an explicit instruction, after both files had been published in two commits.
+
+The alternative was to publish the working documents with the product, so that a reader of the repository sees the cards and how each was closed. The cost of that is a commit after every closed card, for files that describe one installation while the repository is meant for any. The cost of the decision is that a clean checkout has neither file until a session of that checkout creates them, and that the card identifiers quoted in the documents of the repository are explained only locally. The records of the first cards stay readable in the history of the repository.
+
+## D10 — The dedication names one person
+
+**2026-12-24.** The project carries a dedication, `DEDICATION`, in the words it was given: a heading and two lines in Latin that name the person the project is dedicated to. With `LICENSE` (D6) it is the only file that names a person. The text was given for a file of the repository or for its first commit. The file was chosen: the first commit was already published, and a dedication in it would mean rewriting the history of the repository, which is a separate decision.
+
+The alternative was to keep the rule of D6 without a second exception. The cost of the decision is that the published repository names one more person; the benefit is that the dedication is part of the repository as it was given. The guard against names reads files with a suffix and reads neither this file nor the licence, so it needed no change.
+
+## D11 — A handed-off session starts in `yolo`
+
+**2026-12-24.** A session of harness B that a calling session creates in the workspace for a handoff starts with `agent_config.permission_mode` set to `yolo`: routine edits and commands run without an approval, and risky actions, questions and plans still ask. The decision came the same day as an explicit grant, after one handoff had needed twenty-two approvals (B-E12). `auto`, where nothing asks and the built-in guards are off, is not granted, and a session that is not created for a handoff is not covered.
+
+The alternative was to keep `manual` and to answer every call, which worked but cost one approval per tool call. The cost of the decision is that a handed-off session runs file writes and shell commands without a review, so the brief of a handoff names what the session may change. The benefit is that a handoff needs no attendant. B-E17 shows the mode at work for two read-only calls; that a risky action still asks is documented, not exercised.

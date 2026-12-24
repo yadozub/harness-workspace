@@ -30,22 +30,28 @@ def copy_fixtures(case):
     return os.path.join(folder, "workspace")
 
 
-def call(*args, project=None, cwd=None, script=HOOK):
+def call(*args, project=None, cwd=None, script=HOOK, stdin=None):
     """Run the hook the way a harness does.
 
     ``project`` is the directory the harness injects; without it the script has
-    to fall back to its working directory. The variables of the machine the
-    tests run on are never passed on.
+    to fall back to its working directory. ``stdin`` is the event document a
+    harness passes on. The variables of the machine the tests run on are never
+    passed on.
     """
     command = [sys.executable, "-I", script] + list(args)
     env = {name: value for name, value in os.environ.items() if name not in AMBIENT}
     if project is not None:
         env[PROJECT_VARIABLE] = project
-    return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env, cwd=cwd)
+    return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env, cwd=cwd, input=stdin)
 
 
 def run(event, workspace, session="abc"):
     return call(event, "--workspace", workspace, "--session", session, project=workspace)
+
+
+def document(event, session="abc", cwd=None):
+    """Build the event document a harness passes on standard input."""
+    return json.dumps({"hook_event_name": {"start": "SessionStart", "stop": "Stop"}[event], "session_id": session, "cwd": cwd})
 
 
 def log_records(workspace):
@@ -183,6 +189,56 @@ class OnlyInTheWorkspace(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Active tasks: 2", injected(result))
         self.assertEqual(log_records(workspace)[0]["project"], "cwd")
+
+
+class EventDocument(unittest.TestCase):
+    """A harness that passes the event as a document on standard input is served with ``--session -``."""
+
+    OUTSIDE = tempfile.gettempdir()  # a directory that exists and lies outside every test workspace
+
+    def test_the_session_and_its_directory_come_from_the_document(self):
+        workspace = copy_fixtures(self)
+        result = call("start", "--workspace", workspace, "--session", "-", cwd=self.OUTSIDE, stdin=document("start", cwd=workspace))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Active tasks: 2", injected(result))
+        self.assertEqual(log_records(workspace)[0]["project"], "stdin:cwd")
+        marker = hashlib.sha256(b"abc").hexdigest()[:12] + ".json"
+        self.assertTrue(os.path.exists(os.path.join(workspace, "hooks", marker)))
+
+    def test_a_session_of_another_workspace_stays_silent(self):
+        workspace = copy_fixtures(self)
+        for event in ("start", "stop"):
+            result = call(event, "--workspace", workspace, "--session", "-", cwd=workspace, stdin=document(event, cwd=self.OUTSIDE))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "")
+        self.assertFalse(os.path.exists(os.path.join(workspace, "hooks")))
+
+    def test_an_injected_directory_comes_before_the_document(self):
+        workspace = copy_fixtures(self)
+        result = call("start", "--workspace", workspace, "--session", "-", project=workspace, cwd=self.OUTSIDE, stdin=document("start", cwd=self.OUTSIDE))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Active tasks: 2", injected(result))
+        self.assertEqual(log_records(workspace)[0]["project"], "ZCODE_PROJECT_DIR")
+
+    def test_an_unreadable_or_empty_document_changes_nothing(self):
+        for text in ("not a document", "[]", "", '{"session_id": "abc"}'):
+            with self.subTest(text=text):
+                workspace = copy_fixtures(self)
+                result = call("start", "--workspace", workspace, "--session", "-", cwd=workspace, stdin=text)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Active tasks: 2", injected(result))
+                self.assertEqual(log_records(workspace)[0]["project"], "cwd")
+
+    def test_stop_finds_the_session_the_document_names(self):
+        workspace = copy_fixtures(self)
+        call("start", "--workspace", workspace, "--session", "-", cwd=workspace, stdin=document("start", cwd=workspace))
+        journal = os.path.join(workspace, "sessions", "2026-01-08-harbor-lighthouse.md")
+        later = time.time() + 5
+        os.utime(journal, (later, later))
+        result = call("stop", "--workspace", workspace, "--session", "-", cwd=workspace, stdin=document("stop", cwd=workspace))
+        payload = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(payload["hookEventName"], "Stop")
+        self.assertIn("1 row(s) of the session registry are still open", payload["additionalContext"])
 
 
 class NeverFails(unittest.TestCase):
