@@ -1,18 +1,18 @@
 # Next step
 
-**Current card: HW0.4 — Public-release readiness (not started).**
+**Current card: none. The milestone HW0 is complete: HW0.1 to HW0.4.**
 
-HW0.1, HW0.2 and HW0.3 are complete.
+Next cards are not defined yet. Candidates, to be agreed before work starts, come from the open items of the capability matrix: a hook for harness B, behind a separate safe experiment; one `SKILL.md` that works in both harnesses; an export of a transcript; whether a handed-off session can be created without approvals on every tool call.
 
-**Acceptance (HW0.4).** A licence and a repository destination are chosen; installation and the demo run from a clean checkout; all examples are synthetic; personal configuration and private material are excluded; documented claims match the demonstrated harness capabilities (`TASKS.md`). The licence and the destination are decisions outside a session; a session can prepare the choice.
+Known constraint: only a session of harness B can be started from outside (B-E11, B-E12). The opposite direction stays manual until an external entry into harness A is found.
 
-Progress, 2026-12-24:
+## Record of HW0.4
 
-- Licence: chosen. The MIT licence, `LICENSE`, word for word as the SPDX reference except the copyright line (D6 in `docs/decisions.md`).
-- Installation and demo: run from a clean copy of the project tree in an empty temporary directory. 43 tests, `OK`; the reader by the documented command and from another working directory. A clean checkout from a repository waits for the destination: no repository exists yet, and nothing was committed or published.
-- Third-party content: none. An inventory found text files only, with imports from the standard library alone and no notice of somebody else's rights. Three tests in `tests/test_release.py` keep it that way and reject a path of one machine outside the fixtures.
-- Repository name: chosen, `harness-workspace`, the current name of the project, so nothing needs a new name. The criteria were agreed with a second harness, which added one: the availability of the name. Checked on the package index (`https://pypi.org`) and by a web search: the name is free there; the phrase is in use in the documentation of harnesses, as is the alternative `handoff-layer`.
-- Open: the address of the repository and the instruction to commit. Chosen: a public repository on a Git hosting service under a personal account. No repository exists yet, and nothing was committed or published.
+- Ran: an inventory of the project (text files only, imports from the standard library alone, no notice of somebody else's rights); a comparison of `LICENSE` with the SPDX reference, word for word; the documented commands from a clean copy of the tree; after the publication, a clone of the published repository into an empty temporary directory.
+- Result: the MIT licence (`LICENSE`, D6) and one public repository (D7) on the branch `main`. The hosting service shows one commit and detects the licence as MIT. The clone from it passes 43 tests, `OK`, and the documented commands of the reader and of the reminder.
+- Added for this card: `tests/test_release.py`, three guards. Only the standard library and the project are imported; no file carries a notice of somebody else's rights; no path of one machine lies outside the fixtures.
+- Manual steps: the licence, the name of the repository, the hosting and the instruction to commit were decisions outside a session. The name was chosen after a consultation of two harnesses, which added the availability of the name as a criterion. The repository was created empty by hand; a session made the local repository, the commit and the push after the address was given.
+- Not done: the description of the repository is empty. The publication was made from the first commit; the records of this card follow in a later commit.
 
 Known constraint: only a session of harness B can be started from outside (B-E11, B-E12). The opposite direction stays manual until an external entry into harness A is found.
 

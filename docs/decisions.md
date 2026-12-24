@@ -37,3 +37,9 @@ The cost is that the reminder depends on a capability a harness may not grant: a
 **2026-12-24.** The project uses the MIT licence. The text is in `LICENSE`, word for word as the SPDX reference, with one copyright line. The licence file is the only place that names a person; the rule of impersonal code and documentation holds in every other file. The choice was free: an inventory on the same day found no third-party code and no dependency, only text files with imports from the standard library. A test now keeps it that way.
 
 The alternative was a BSD licence. It differs in wording and in a clause that protects the names of the authors, which an impersonal project does not need. The cost of any permissive licence is that it grants no patent right and gives no warranty; the benefit is a short text that is understood everywhere and lets anybody use, change and redistribute the project.
+
+## D7 — One public repository holds the published project
+
+**2026-12-24.** The published project lives in one public repository, `https://github.com/yadozub/harness-workspace`, on the branch `main`. It holds the product only: scripts, tests, fixtures and documents. The workspace the project was made in stays outside it, because it holds local paths and session journals. A commit and a publication are made only on an explicit instruction.
+
+The cost is that the published documents can lag behind the working tree between instructions. The benefit is one place that anybody can clone, with a clean checkout that passes the tests.
