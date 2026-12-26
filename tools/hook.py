@@ -5,8 +5,9 @@ The script is called by a lifecycle hook, prints one JSON document for the
 harness and always exits with code 0: also when the workspace is unreadable,
 when the status reader is missing and when its own arguments are wrong.
 
-    python -I tools/hook.py start --workspace <dir> [--session <id>]
-    python -I tools/hook.py stop  --workspace <dir> [--session <id>]
+    python -I tools/hook.py start  --workspace <dir> [--session <id>]
+    python -I tools/hook.py prompt --workspace <dir> [--session <id>]
+    python -I tools/hook.py stop   --workspace <dir> [--session <id>]
 
 ``--session -`` serves a harness that passes the event as a JSON document on
 standard input instead of variables: the script then reads the session
@@ -15,16 +16,29 @@ identifier, and the directory of the session (``cwd``), from that document.
 ``start`` (SessionStart) injects the state of the workspace: the active tasks
 and the open sessions, as the status reader resolves them. It runs on every
 start of a session, also after a resume or a compaction, and keeps the first
-start time of the session, so that the reminder at stop sees all of its work.
+start time of the session.
 
-``stop`` (Stop) reminds at most once per session, and only when the journal of
-an open session row changed since this session started. A session that only
-chats, or that registered nothing, is left alone. The reminder never blocks.
+``stop`` (Stop) notes which rows of the session registry are open and had
+their journal change while the turn ran: since the last prompt of the session,
+or since its start, and not later than the moment the turn ended. It prints
+nothing. A harness may drop the text a hook prints at stop, so the reminder is
+not delivered there.
+
+``prompt`` (UserPromptSubmit) delivers the reminder: when an earlier turn of
+the session changed the journal of a row that is still open, the next prompt
+of the session is told which rows, once. A row closed in the meantime is left
+out. A session that only chats, or that registered nothing, is left alone.
+The reminder never blocks.
 
 Each run appends one line to ``<workspace>/hooks/log.jsonl``. The session
 identifier comes from ``--session`` or from the environment variable a harness
-injects; only a short hash of it is stored. A marker of a session that did not
-start for MARKER_DAYS days is removed.
+injects; only a short hash of it is stored. One marker per session holds its
+first start time, the time of its last prompt and the rows that wait for a
+reminder. A run changes the marker under a lock and writes it whole or not at
+all. A reminder is printed only after its delivery is recorded, and is put
+back when it cannot be printed. ``HOOK_LOCK_WAIT`` sets for how many seconds a
+run waits for the lock, two by default; the tests shorten it. A marker of a
+session that did not start for MARKER_DAYS days is removed.
 
 The hook is declared once for a harness and acts only in a session whose
 directory is the workspace or lies inside it. The directory comes from the
@@ -40,13 +54,20 @@ import json
 import os
 import sys
 import time
+from contextlib import contextmanager
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-EVENT_NAMES = {"start": "SessionStart", "stop": "Stop"}
+EVENT_NAMES = {"start": "SessionStart", "prompt": "UserPromptSubmit", "stop": "Stop"}
 SESSION_VARIABLES = ("CLAUDE_SESSION_ID", "ZCODE_SESSION_ID")
 PROJECT_VARIABLES = ("ZCODE_PROJECT_DIR", "CLAUDE_PROJECT_DIR")
 MARKER_DAYS = 30
+LOCK_STALE = 10  # seconds: a lock held longer than this was left behind by a run that died
+SKEW = 2  # seconds: how far ahead of the clock a journal may be stamped and still count as changed
+try:
+    LOCK_WAIT = float(os.environ.get("HOOK_LOCK_WAIT", 2))
+except ValueError:
+    LOCK_WAIT = 2.0
 
 
 def project_directory(stated=""):
@@ -113,16 +134,60 @@ def read_marker(path):
 
 
 def write_marker(path, state):
+    """Write the marker of a session whole or not at all, and tell whether it was written."""
+    temporary = "%s.%d.tmp" % (path, os.getpid())
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as handle:
+        with open(temporary, "w", encoding="utf-8") as handle:
             json.dump(state, handle)
+        os.replace(temporary, path)
+        return True
     except Exception:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        return False
+
+
+@contextmanager
+def locked(path):
+    """Hold the lock of a marker for a change; yield False when another run keeps it."""
+    lock = path + ".lock"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except OSError:
         pass
+    deadline = time.time() + LOCK_WAIT
+    held = False
+    while not held:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            held = True
+        except FileExistsError:
+            if time.time() >= deadline:
+                break
+            try:
+                if time.time() - os.path.getmtime(lock) > LOCK_STALE:
+                    os.remove(lock)
+                    continue
+            except OSError:
+                pass
+            time.sleep(0.02)
+        except OSError:  # no lock can be made here: the change goes on without one
+            break
+    try:
+        yield held
+    finally:
+        if held:
+            try:
+                os.remove(lock)
+            except OSError:
+                pass
 
 
 def prune(workspace):
-    """Remove the markers of sessions that did not start for MARKER_DAYS days."""
+    """Remove the markers of sessions that did not start for MARKER_DAYS days, and old locks."""
     cutoff = time.time() - MARKER_DAYS * 86400
     try:
         names = os.listdir(state_dir(workspace))
@@ -133,19 +198,22 @@ def prune(workspace):
         try:
             if name.endswith(".json") and os.path.getmtime(path) < cutoff:
                 os.remove(path)
+            elif name.endswith((".lock", ".tmp")) and os.path.getmtime(path) < time.time() - LOCK_STALE:
+                os.remove(path)
         except OSError:
             pass
 
 
-def remember(workspace, session_id):
+def remember(path):
     """Write the marker of a session and keep its first start time."""
-    path = marker_path(workspace, session_id)
     previous = read_marker(path) or {}
     now = time.time()
     started = previous.get("started")
     if not isinstance(started, (int, float)):
         started = now
-    write_marker(path, {"started": min(started, now), "reminded": bool(previous.get("reminded"))})
+    state = {name: previous[name] for name in ("prompted", "pending") if name in previous}
+    state["started"] = min(started, now)
+    write_marker(path, state)
 
 
 def answer(event, text):
@@ -164,23 +232,23 @@ def start_text(summary):
     return "\n".join(lines)
 
 
-def stop_text(count):
+def reminder_text(rows):
     return (
-        "%d row(s) of the session registry are still open, and a journal linked to them changed during this session. "
+        "%d row(s) of the session registry are open, and the journal of each changed while a turn of this session ran: %s. "
         "If one of them is yours and the work is finished, close it: update your journal and your line in sessions/INDEX.md, then STATUS.md. "
-        "If the work continues, do nothing; this reminder comes once per session." % count
+        "Leave the rows of other sessions alone. If your work continues, do nothing." % (len(rows), ", ".join(rows))
     )
 
 
-def touched_rows(summary, started):
-    """Return the open session rows whose journal changed since the session started."""
+def touched_rows(summary, since, until):
+    """Return the open session rows whose journal changed between two moments."""
     touched = []
     for session in summary["open_sessions"]:
         try:
             modified = os.path.getmtime(session["journal"]) if session["journal"] else 0
         except OSError:
             modified = 0
-        if modified >= started:
+        if since <= modified <= until:
             touched.append(session["session"])
     return touched
 
@@ -196,6 +264,23 @@ def summarize(workspace):
     return status.summarize(argparse.Namespace(workspace=workspace))
 
 
+def still_open(workspace, rows):
+    """Drop the rows that were closed while the reminder waited for its prompt."""
+    try:
+        return [session["session"] for session in summarize(workspace)["open_sessions"] if session["session"] in rows]
+    except Exception:
+        return rows
+
+
+def give_back(path, rows):
+    """Return a reminder to the marker of the session when it could not be printed."""
+    with locked(path) as held:
+        if held:
+            state = read_marker(path) or {}
+            state["pending"] = sorted(set(state.get("pending") or []) | set(rows))
+            write_marker(path, state)
+
+
 def start(workspace, session_id, source):
     try:
         summary = summarize(workspace)
@@ -203,35 +288,78 @@ def start(workspace, session_id, source):
         log(workspace, "start", {"session": session_id, "project": source, "ok": False, "error": str(error)[:200]})
         return
     if session_id:
-        remember(workspace, session_id)
+        path = marker_path(workspace, session_id)
+        with locked(path) as held:
+            if held:
+                remember(path)
         prune(workspace)
     log(workspace, "start", {"session": session_id, "project": source, "ok": True, "active_tasks": len(summary["active_tasks"]), "open_sessions": len(summary["open_sessions"])})
     print(answer("start", start_text(summary)))
 
 
 def stop(workspace, session_id, source):
-    state = read_marker(marker_path(workspace, session_id)) if session_id else None
-    if not state or state.get("reminded"):
-        log(workspace, "stop", {"session": session_id, "project": source, "reminded": False, "reason": "no start in this session" if not state else "already reminded"})
+    """Note the open rows whose journal changed while the turn ran, for the reminder at the next prompt."""
+    path = marker_path(workspace, session_id)
+    if not session_id or not read_marker(path):
+        log(workspace, "stop", {"session": session_id, "project": source, "reason": "no start in this session"})
         return
+    ended = time.time()
     try:
         summary = summarize(workspace)
     except Exception as error:
-        log(workspace, "stop", {"session": session_id, "project": source, "reminded": False, "error": str(error)[:200]})
+        log(workspace, "stop", {"session": session_id, "project": source, "ok": False, "error": str(error)[:200]})
         return
-    touched = touched_rows(summary, state.get("started", 0))
-    if not touched:
-        log(workspace, "stop", {"session": session_id, "project": source, "reminded": False, "reason": "no open row touched", "open_sessions": len(summary["open_sessions"])})
+    with locked(path) as held:  # the reader ran outside the lock: it is slow, and the change is short
+        state = read_marker(path) or {}
+        since = state.get("prompted") or state.get("started", 0)
+        touched = touched_rows(summary, since, ended + SKEW)
+        waiting = state.get("pending") if isinstance(state.get("pending"), list) else []
+        state["pending"] = sorted(set(waiting) | set(touched))
+        saved = write_marker(path, state) if held else False
+    log(workspace, "stop", {"session": session_id, "project": source, "rows": len(touched), "pending": len(state["pending"]), "saved": saved})
+
+
+def prompt(workspace, session_id, source):
+    """Remind, once, at the first prompt after a turn of the session changed an open row."""
+    path = marker_path(workspace, session_id)
+    with locked(path) as held:
+        state = read_marker(path) if session_id else None
+        if not state:
+            log(workspace, "prompt", {"session": session_id, "project": source, "reason": "no start in this session"})
+            return
+        pending = state.pop("pending", [])
+        if not isinstance(pending, list):
+            pending = []
+        state["prompted"] = time.time()
+        saved = write_marker(path, state) if held else False
+    if not saved:  # the rows stay in the marker: the reminder waits for a prompt that can record its delivery
+        log(workspace, "prompt", {"session": session_id, "project": source, "saved": False})
         return
-    state["reminded"] = True
-    write_marker(marker_path(workspace, session_id), state)
-    log(workspace, "stop", {"session": session_id, "project": source, "reminded": True, "rows": len(touched)})
-    print(answer("stop", stop_text(len(touched))))
+    delivered = [row for row in still_open(workspace, pending)]
+    log(workspace, "prompt", {"session": session_id, "project": source, "rows": len(pending), "delivered": len(delivered)})
+    if delivered:
+        try:
+            print(answer("prompt", reminder_text(delivered)))
+        except Exception:  # nothing reached the harness: the reminder comes back
+            give_back(path, delivered)
+
+
+EVENTS = {"prompt": prompt, "start": start, "stop": stop}
+
+
+class QuietParser(argparse.ArgumentParser):
+    """A wrong argument or a help request ends the run with code 0 and no output at all."""
+
+    def error(self, message):
+        raise SystemExit(2)
+
+    def print_help(self, file=None):
+        pass
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Remind a session of the workspace protocol; never blocks.")
-    parser.add_argument("event", choices=("start", "stop"))
+    parser = QuietParser(description="Remind a session of the workspace protocol; never blocks.")
+    parser.add_argument("event", choices=("prompt", "start", "stop"))
     parser.add_argument("--workspace", default=".", help="workspace directory (default: current directory)")
     parser.add_argument("--session", help="session identifier (default: the variable a harness injects)")
     try:
@@ -257,7 +385,7 @@ def main(argv=None):
     if not inside(project, workspace):  # a session of another workspace: nothing to remind, nothing to log
         return 0
     try:
-        (start if args.event == "start" else stop)(workspace, session_id, source)
+        EVENTS[args.event](workspace, session_id, source)
     except Exception as error:  # a hook must never break a session
         try:
             log(workspace, args.event, {"session": session_id, "project": source, "ok": False, "error": type(error).__name__})

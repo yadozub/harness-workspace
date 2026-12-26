@@ -39,7 +39,7 @@ def numbered_lines(text):
 
 
 class NoThirdParty(unittest.TestCase):
-    """The licence of D6 rests on this: the project brings no code of somebody else."""
+    """The choice of a permissive licence rests on this: the project brings no code of somebody else."""
 
     def test_every_import_is_the_standard_library_or_the_project(self):
         local = {os.path.splitext(name)[0] for folder in ("tools", "tests") for name in os.listdir(os.path.join(ROOT, folder))}

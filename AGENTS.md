@@ -2,10 +2,10 @@
 
 ## Read first
 
-1. `NEXT_STEP.md`, the local status document of this checkout — current work and its acceptance. It is kept out of the repository (D9); a clean checkout has none until work starts.
+1. `NEXT_STEP.md`, the local status document of this checkout — current work and its acceptance. It is kept out of the repository; a clean checkout has none until work starts.
 2. `docs/architecture.md` — product boundaries and components.
-3. `docs/decisions.md` — decisions and their reasons.
-4. `TASKS.md`, the cards of this checkout — the whole card being worked on. Also kept out of the repository (D9).
+3. `docs/decisions.md`, the decisions of this checkout and their reasons. Also kept out of the repository.
+4. `TASKS.md`, the cards of this checkout — the whole card being worked on. Also kept out of the repository.
 
 ## Working principles
 
@@ -19,7 +19,7 @@
 - Prefer the smallest implementation that proves the current card. Confirm a library before adding it and record the reason for a new dependency.
 - Code changes need reproducible checks. A harness integration needs a real end-to-end check or an explicit unverified status.
 - Do not commit or publish without an explicit instruction to do so.
-- Keep working documents out of the repository: the cards and the status document stay in the checkout and are ignored (D9).
+- Keep working documents out of the repository: the cards, the status document and the decisions stay in the checkout and are ignored.
 
 ## Task evidence
 

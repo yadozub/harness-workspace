@@ -20,7 +20,7 @@ Independent agent sessions lose continuity. Users repeatedly reconstruct project
 
 The current milestone defines and validates the minimum viable workflow across two harnesses. Harness-specific APIs, hooks, and session access are capability questions; they are not assumed to exist.
 
-The active task and the record of each closed card are kept in a local status document, `NEXT_STEP.md`, which is not part of the repository (D9); `docs/architecture.md` holds the proposed design.
+The active task and the record of each closed card are kept in a local status document, `NEXT_STEP.md`, which is not part of the repository, as little as the cards and the decisions of the project; `docs/architecture.md` holds the proposed design.
 
 ## Status reader
 
@@ -43,11 +43,12 @@ Both observed harnesses discover a skill in `.agents/skills/` of a workspace, so
 
 ## Protocol reminder
 
-A second script reminds a session of the workspace protocol. A harness calls it as two lifecycle hooks, `SessionStart` and `Stop`. It prints one JSON document and always exits with code 0:
+A second script reminds a session of the workspace protocol. A harness calls it as three lifecycle hooks, `SessionStart`, `UserPromptSubmit` and `Stop`. It prints one JSON document and always exits with code 0:
 
 ```sh
-python -I tools/hook.py start --workspace <workspace> [--session <id>]
-python -I tools/hook.py stop  --workspace <workspace> [--session <id>]
+python -I tools/hook.py start  --workspace <workspace> [--session <id>]
+python -I tools/hook.py prompt --workspace <workspace> [--session <id>]
+python -I tools/hook.py stop   --workspace <workspace> [--session <id>]
 ```
 
 A harness that passes the event as a JSON document on standard input, instead of variables, is served with `--session -`: the script then reads the session identifier and the directory of the session from the document. Both observed harnesses run the reminder from their user configuration, without a review. For the second one the rule is:
@@ -59,9 +60,9 @@ command = "<interpreter> -I <repository>/tools/hook.py start --workspace <worksp
 timeout = 20
 ```
 
-The second rule is the same with `Stop` and `stop`. At `Stop`, that harness drops the text a hook prints with code 0 and acts only on a block, which the reminder never emits; there the reminder at stop is a line in the log and nothing more (`docs/capability-matrix.md`, B-E15).
+The other two rules are the same with `UserPromptSubmit` and `prompt`, and with `Stop` and `stop`. That harness drops the text a hook prints at `Stop` and acts only on a block, which the reminder never emits; that is why the reminder is delivered at the next prompt and not at stop.
 
-At start it injects the active tasks and the open sessions. At stop it reminds, at most once per session, to close an open session row whose journal changed during the session. Each run appends a line to `<workspace>/hooks/log.jsonl`. Declared once for a harness, the script acts only in a session whose directory is the workspace or lies inside it; in any other session it ends at once and writes nothing. Whether a harness runs a hook declared in a workspace depends on the harness; see `docs/capability-matrix.md`.
+At start it injects the active tasks and the open sessions. At the end of a turn it notes which open rows had their journal change while the turn ran, and prints nothing. At the next prompt it reminds, once, to close such a row, and names the rows. Each run appends a line to `<workspace>/hooks/log.jsonl`. Declared once for a harness, the script acts only in a session whose directory is the workspace or lies inside it; in any other session it ends at once and writes nothing. Whether a harness runs a hook declared in a workspace depends on the harness; see `docs/capability-matrix.md`.
 
 ## Privacy and scope
 

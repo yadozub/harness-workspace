@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,38 +21,104 @@ FIXTURES = os.path.join(ROOT, "fixtures")
 HOOK = os.path.join(ROOT, "tools", "hook.py")
 PROJECT_VARIABLE = "ZCODE_PROJECT_DIR"
 AMBIENT = ("ZCODE_PROJECT_DIR", "CLAUDE_PROJECT_DIR")
+LIGHTHOUSE = "2026-01-08-harbor-lighthouse.md"
+BOREALIS = "2026-01-09-borealis-start.md"
+CLOSED_STDOUT = '''
+import runpy
+import sys
+
+
+class Closed:
+    def reconfigure(self, **options):
+        pass
+
+    def write(self, text):
+        raise OSError("closed")
+
+    def flush(self):
+        pass
+
+
+hook, workspace = sys.argv[1], sys.argv[2]
+sys.stdout = Closed()
+sys.argv = [hook, "prompt", "--workspace", workspace, "--session", "abc"]
+runpy.run_path(hook, run_name="__main__")
+'''
 
 
 def copy_fixtures(case):
-    """Give a test a temporary copy of the fixtures that it may write into."""
+    """Give a test a temporary copy of the fixtures that it may write into.
+
+    Every file of the copy is stamped a day back, so that a journal counts as
+    changed during a turn only when a test stamps it. Without this the tests
+    would depend on the age of the files in the checkout: in a fresh clone
+    every file is new.
+    """
     folder = tempfile.mkdtemp(prefix="hw-hook-")
     case.addCleanup(shutil.rmtree, folder, True)
     shutil.copytree(FIXTURES, folder, dirs_exist_ok=True)
+    old = time.time() - 86400
+    for base, _, names in os.walk(folder):
+        for name in names:
+            os.utime(os.path.join(base, name), (old, old))
     return os.path.join(folder, "workspace")
 
 
-def call(*args, project=None, cwd=None, script=HOOK, stdin=None):
+def call(*args, project=None, cwd=None, script=HOOK, stdin=None, wait=None):
     """Run the hook the way a harness does.
 
     ``project`` is the directory the harness injects; without it the script has
     to fall back to its working directory. ``stdin`` is the event document a
-    harness passes on. The variables of the machine the tests run on are never
-    passed on.
+    harness passes on. ``wait`` shortens the time the script waits for the lock
+    of a marker. The variables of the machine the tests run on are never passed on.
     """
     command = [sys.executable, "-I", script] + list(args)
     env = {name: value for name, value in os.environ.items() if name not in AMBIENT}
     if project is not None:
         env[PROJECT_VARIABLE] = project
+    if wait is not None:
+        env["HOOK_LOCK_WAIT"] = str(wait)
     return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env, cwd=cwd, input=stdin)
 
 
-def run(event, workspace, session="abc"):
-    return call(event, "--workspace", workspace, "--session", session, project=workspace)
+def run(event, workspace, session="abc", **options):
+    return call(event, "--workspace", workspace, "--session", session, project=workspace, **options)
 
 
 def document(event, session="abc", cwd=None):
     """Build the event document a harness passes on standard input."""
-    return json.dumps({"hook_event_name": {"start": "SessionStart", "stop": "Stop"}[event], "session_id": session, "cwd": cwd})
+    names = {"start": "SessionStart", "prompt": "UserPromptSubmit", "stop": "Stop"}
+    return json.dumps({"hook_event_name": names[event], "session_id": session, "cwd": cwd})
+
+
+def marker_path(workspace, session="abc"):
+    return os.path.join(workspace, "hooks", hashlib.sha256(session.encode()).hexdigest()[:12] + ".json")
+
+
+def marker(workspace, session="abc"):
+    """Read the marker of a session."""
+    with open(marker_path(workspace, session), encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def write_marker(workspace, state, session="abc"):
+    with open(marker_path(workspace, session), "w", encoding="utf-8") as handle:
+        json.dump(state, handle)
+
+
+def age(workspace, seconds=1000):
+    """Move the start and the last prompt of a session back in time, as after a long session."""
+    state = marker(workspace)
+    for name in ("started", "prompted"):
+        if isinstance(state.get(name), (int, float)):
+            state[name] -= seconds
+    write_marker(workspace, state)
+
+
+def touch(workspace, journal=LIGHTHOUSE, offset=-0.5):
+    """Stamp the journal of an open row: half a second ago, or at another offset from now."""
+    moment = time.time() + offset
+    os.utime(os.path.join(workspace, "sessions", journal), (moment, moment))
 
 
 def log_records(workspace):
@@ -63,6 +130,11 @@ def injected(result):
     return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
 
 
+def delivered(result):
+    """Return the whole document a hook printed for a harness."""
+    return json.loads(result.stdout)["hookSpecificOutput"]
+
+
 class Start(unittest.TestCase):
     def test_injects_the_workspace_state_and_logs_the_run(self):
         workspace = copy_fixtures(self)
@@ -72,8 +144,8 @@ class Start(unittest.TestCase):
         self.assertEqual(payload["hookEventName"], "SessionStart")
         self.assertIn("Active tasks: 2", payload["additionalContext"])
         self.assertIn("Open sessions: 2", payload["additionalContext"])
-        marker = hashlib.sha256(b"abc").hexdigest()[:12] + ".json"
-        self.assertEqual(set(os.listdir(os.path.join(workspace, "hooks"))), {"log.jsonl", marker})
+        marker_name = hashlib.sha256(b"abc").hexdigest()[:12] + ".json"
+        self.assertEqual(set(os.listdir(os.path.join(workspace, "hooks"))), {"log.jsonl", marker_name})
         records = log_records(workspace)
         self.assertEqual([record["event"] for record in records], ["start"])
         self.assertTrue(records[0]["ok"])
@@ -92,62 +164,216 @@ class Start(unittest.TestCase):
         self.assertIn("Active tasks: 2", injected(result))
         self.assertEqual([name for name in os.listdir(os.path.join(workspace, "hooks")) if name.endswith(".json")], [])
 
-    def test_a_later_start_keeps_the_first_start_time_and_the_reminder_state(self):
+    def test_a_later_start_keeps_the_first_start_time_and_the_rows_that_wait(self):
         workspace = copy_fixtures(self)
         run("start", workspace)
-        marker = os.path.join(workspace, "hooks", hashlib.sha256(b"abc").hexdigest()[:12] + ".json")
-        with open(marker, "w", encoding="utf-8") as handle:
-            json.dump({"started": 1000.0, "reminded": True}, handle)
+        write_marker(workspace, {"started": 1000.0, "pending": ["lighthouse-check"]})
         run("start", workspace)
-        with open(marker, encoding="utf-8") as handle:
-            state = json.load(handle)
-        self.assertEqual(state["started"], 1000.0)
-        self.assertTrue(state["reminded"])
+        self.assertEqual(marker(workspace), {"started": 1000.0, "pending": ["lighthouse-check"]})
 
-    def test_an_old_marker_is_removed_at_the_next_start(self):
+    def test_an_old_marker_and_an_old_lock_are_removed_at_the_next_start(self):
         workspace = copy_fixtures(self)
         os.makedirs(os.path.join(workspace, "hooks"))
-        stale = os.path.join(workspace, "hooks", "stale.json")
-        with open(stale, "w", encoding="utf-8") as handle:
-            handle.write("{}")
         old = time.time() - 40 * 86400
-        os.utime(stale, (old, old))
+        for name in ("stale.json", "stale.json.lock"):
+            path = os.path.join(workspace, "hooks", name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("{}")
+            os.utime(path, (old, old))
         run("start", workspace)
-        self.assertEqual(set(os.listdir(os.path.join(workspace, "hooks"))), {"log.jsonl", hashlib.sha256(b"abc").hexdigest()[:12] + ".json"})
+        self.assertEqual(set(os.listdir(os.path.join(workspace, "hooks"))), {"log.jsonl", marker_path(workspace).rsplit(os.sep, 1)[-1]})
 
 
 class Stop(unittest.TestCase):
-    def test_no_reminder_without_a_start_in_the_same_session(self):
+    """The end of a turn notes the open rows that changed; it prints nothing."""
+
+    def test_notes_the_rows_that_changed_while_the_turn_ran(self):
+        workspace = copy_fixtures(self)
+        run("start", workspace)
+        run("prompt", workspace)
+        age(workspace)
+        touch(workspace)
+        result = run("stop", workspace)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(marker(workspace)["pending"], ["lighthouse-check"])
+        self.assertEqual([log_records(workspace)[-1][name] for name in ("rows", "saved")], [1, True])
+
+    def test_notes_nothing_while_no_open_row_was_touched(self):
+        workspace = copy_fixtures(self)
+        run("start", workspace)
+        run("prompt", workspace)
+        age(workspace)
+        run("stop", workspace)
+        self.assertEqual(marker(workspace)["pending"], [])
+        self.assertEqual(log_records(workspace)[-1]["rows"], 0)
+
+    def test_the_rows_of_several_turns_wait_together(self):
+        workspace = copy_fixtures(self)
+        run("start", workspace)
+        age(workspace)
+        touch(workspace, LIGHTHOUSE)
+        run("stop", workspace)
+        touch(workspace, BOREALIS)
+        run("stop", workspace)
+        self.assertEqual(marker(workspace)["pending"], ["borealis-start", "lighthouse-check"])
+
+    def test_nothing_is_noted_without_a_start_in_the_same_session(self):
         workspace = copy_fixtures(self)
         result = run("stop", workspace)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
         self.assertEqual(log_records(workspace)[-1]["reason"], "no start in this session")
+        self.assertFalse(os.path.exists(marker_path(workspace)))
 
-    def test_silent_while_no_open_row_was_touched(self):
+    def test_a_journal_stamped_ahead_of_the_clock_is_not_a_change(self):
         workspace = copy_fixtures(self)
         run("start", workspace)
-        result = run("stop", workspace)
+        age(workspace)
+        touch(workspace, offset=300)
+        run("stop", workspace)
+        self.assertEqual(marker(workspace)["pending"], [])
+
+    def test_waits_for_the_lock_and_gives_up_without_writing(self):
+        workspace = copy_fixtures(self)
+        run("start", workspace)
+        run("prompt", workspace)
+        age(workspace)
+        touch(workspace)
+        with open(marker_path(workspace) + ".lock", "w", encoding="utf-8"):
+            pass
+        result = run("stop", workspace, wait=0.2)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
-        self.assertEqual(log_records(workspace)[-1]["reason"], "no open row touched")
+        self.assertEqual(marker(workspace).get("pending", []), [], "a run that gave up changes nothing")
+        self.assertIs(log_records(workspace)[-1]["saved"], False)
 
-    def test_reminds_once_when_an_open_row_was_touched(self):
+    def test_a_lock_left_behind_by_a_dead_run_is_broken(self):
         workspace = copy_fixtures(self)
         run("start", workspace)
-        journal = os.path.join(workspace, "sessions", "2026-01-08-harbor-lighthouse.md")
-        later = time.time() + 5
-        os.utime(journal, (later, later))
-        first = run("stop", workspace)
-        payload = json.loads(first.stdout)["hookSpecificOutput"]
-        self.assertEqual(payload["hookEventName"], "Stop")
-        self.assertIn("1 row(s) of the session registry are still open", payload["additionalContext"])
-        self.assertIn("do nothing", payload["additionalContext"])
-        second = run("stop", workspace)
-        self.assertEqual(second.stdout, "")
-        records = log_records(workspace)
-        self.assertEqual([record["event"] for record in records], ["start", "stop", "stop"])
-        self.assertEqual([record.get("reminded") for record in records[1:]], [True, False])
+        run("prompt", workspace)
+        age(workspace)
+        touch(workspace)
+        lock = marker_path(workspace) + ".lock"
+        with open(lock, "w", encoding="utf-8"):
+            pass
+        old = time.time() - 60
+        os.utime(lock, (old, old))
+        run("stop", workspace)
+        self.assertEqual(marker(workspace)["pending"], ["lighthouse-check"])
+        self.assertFalse(os.path.exists(lock))
+
+
+class Prompt(unittest.TestCase):
+    """The reminder reaches the session at its first prompt after a turn changed an open row."""
+
+    def test_reminds_once_and_names_the_rows(self):
+        workspace = copy_fixtures(self)
+        run("start", workspace)
+        self.assertEqual(run("prompt", workspace).stdout, "", "nothing changed before the first prompt")
+        age(workspace)
+        touch(workspace)
+        run("stop", workspace)
+        payload = delivered(run("prompt", workspace))
+        self.assertEqual(payload["hookEventName"], "UserPromptSubmit")
+        self.assertIn("1 row(s) of the session registry are open", payload["additionalContext"])
+        self.assertIn("lighthouse-check", payload["additionalContext"])
+        self.assertNotIn("pending", marker(workspace))
+        run("stop", workspace)  # a quiet turn
+        self.assertEqual(run("prompt", workspace).stdout, "", "the same change is not told twice")
+
+    def test_stays_silent_when_no_turn_changed_an_open_row(self):
+        workspace = copy_fixtures(self)
+        run("start", workspace)
+        run("prompt", workspace)
+        age(workspace)
+        run("stop", workspace)
+        self.assertEqual(run("prompt", workspace).stdout, "")
+
+    def test_a_change_older_than_the_previous_prompt_is_not_counted(self):
+        workspace = copy_fixtures(self)
+        run("start", workspace)
+        touch(workspace)
+        run("prompt", workspace)
+        run("stop", workspace)
+        self.assertEqual(run("prompt", workspace).stdout, "")
+
+    def test_without_a_prompt_before_it_the_turn_begins_at_the_start_of_the_session(self):
+        workspace = copy_fixtures(self)
+        run("start", workspace)
+        age(workspace)
+        touch(workspace)
+        run("stop", workspace)
+        self.assertIn("lighthouse-check", delivered(run("prompt", workspace))["additionalContext"])
+
+    def test_nothing_is_written_without_a_start_in_the_same_session(self):
+        workspace = copy_fixtures(self)
+        result = run("prompt", workspace)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(os.path.exists(marker_path(workspace)))
+
+    def test_reads_the_session_from_the_event_document(self):
+        workspace = copy_fixtures(self)
+        call("start", "--workspace", workspace, "--session", "-", cwd=workspace, stdin=document("start", cwd=workspace))
+        age(workspace)
+        touch(workspace)
+        call("stop", "--workspace", workspace, "--session", "-", cwd=workspace, stdin=document("stop", cwd=workspace))
+        result = call("prompt", "--workspace", workspace, "--session", "-", cwd=workspace, stdin=document("prompt", cwd=workspace))
+        self.assertIn("lighthouse-check", injected(result))
+
+    def test_a_row_closed_before_the_reminder_is_left_out(self):
+        workspace = copy_fixtures(self)
+        run("start", workspace)
+        run("prompt", workspace)
+        age(workspace)
+        touch(workspace)
+        run("stop", workspace)
+        registry = os.path.join(workspace, "sessions", "INDEX.md")
+        with open(registry, encoding="utf-8") as handle:
+            text = handle.read()
+        with open(registry, "w", encoding="utf-8") as handle:
+            handle.write(text.replace("| in progress |", "| completed |"))
+        result = run("prompt", workspace)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(log_records(workspace)[-1]["delivered"], 0)
+
+    def test_the_reminder_waits_when_the_marker_cannot_be_written(self):
+        workspace = copy_fixtures(self)
+        run("start", workspace)
+        run("prompt", workspace)
+        age(workspace)
+        touch(workspace)
+        run("stop", workspace)
+        os.chmod(marker_path(workspace), stat.S_IREAD)
+        self.addCleanup(os.chmod, marker_path(workspace), stat.S_IWRITE)
+        result = run("prompt", workspace)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIs(log_records(workspace)[-1]["saved"], False)
+        self.assertEqual(marker(workspace)["pending"], ["lighthouse-check"])
+        os.chmod(marker_path(workspace), stat.S_IWRITE)
+        self.assertIn("lighthouse-check", delivered(run("prompt", workspace))["additionalContext"])
+
+    def test_the_reminder_comes_back_when_it_cannot_be_printed(self):
+        workspace = copy_fixtures(self)
+        run("start", workspace)
+        run("prompt", workspace)
+        age(workspace)
+        touch(workspace)
+        run("stop", workspace)
+        with tempfile.TemporaryDirectory() as folder:
+            runner = os.path.join(folder, "closed_stdout.py")
+            with open(runner, "w", encoding="utf-8") as handle:
+                handle.write(CLOSED_STDOUT)
+            # the runner takes the hook and the workspace as its own arguments
+            command = [sys.executable, "-I", runner, HOOK, workspace]
+            env = {name: value for name, value in os.environ.items() if name not in AMBIENT}
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env, cwd=workspace)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(marker(workspace)["pending"], ["lighthouse-check"])
+        self.assertIn("lighthouse-check", delivered(run("prompt", workspace))["additionalContext"])
 
 
 class OnlyInTheWorkspace(unittest.TestCase):
@@ -156,7 +382,7 @@ class OnlyInTheWorkspace(unittest.TestCase):
     def test_silent_in_a_session_of_another_workspace(self):
         workspace = copy_fixtures(self)
         other = os.path.join(tempfile.gettempdir(), "another-project")
-        for event in ("start", "stop"):
+        for event in ("start", "stop", "prompt"):
             result = call(event, "--workspace", workspace, project=other)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "")
@@ -202,12 +428,11 @@ class EventDocument(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Active tasks: 2", injected(result))
         self.assertEqual(log_records(workspace)[0]["project"], "stdin:cwd")
-        marker = hashlib.sha256(b"abc").hexdigest()[:12] + ".json"
-        self.assertTrue(os.path.exists(os.path.join(workspace, "hooks", marker)))
+        self.assertTrue(os.path.exists(marker_path(workspace)))
 
     def test_a_session_of_another_workspace_stays_silent(self):
         workspace = copy_fixtures(self)
-        for event in ("start", "stop"):
+        for event in ("start", "stop", "prompt"):
             result = call(event, "--workspace", workspace, "--session", "-", cwd=workspace, stdin=document(event, cwd=self.OUTSIDE))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "")
@@ -229,27 +454,18 @@ class EventDocument(unittest.TestCase):
                 self.assertIn("Active tasks: 2", injected(result))
                 self.assertEqual(log_records(workspace)[0]["project"], "cwd")
 
-    def test_stop_finds_the_session_the_document_names(self):
-        workspace = copy_fixtures(self)
-        call("start", "--workspace", workspace, "--session", "-", cwd=workspace, stdin=document("start", cwd=workspace))
-        journal = os.path.join(workspace, "sessions", "2026-01-08-harbor-lighthouse.md")
-        later = time.time() + 5
-        os.utime(journal, (later, later))
-        result = call("stop", "--workspace", workspace, "--session", "-", cwd=workspace, stdin=document("stop", cwd=workspace))
-        payload = json.loads(result.stdout)["hookSpecificOutput"]
-        self.assertEqual(payload["hookEventName"], "Stop")
-        self.assertIn("1 row(s) of the session registry are still open", payload["additionalContext"])
-
 
 class NeverFails(unittest.TestCase):
-    """Every path a harness can reach ends with code 0 and no document."""
+    """Every path a harness can reach ends with code 0 and no output."""
 
-    def test_a_wrong_argument_exits_zero(self):
+    def test_a_wrong_argument_or_a_help_request_exits_zero_and_prints_nothing(self):
         workspace = copy_fixtures(self)
-        for arguments in (("start", "--no-such-option"), (), ("later",)):
-            result = call(*(arguments + ("--workspace", workspace)), project=workspace)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "")
+        for arguments in (("start", "--no-such-option"), (), ("later",), ("stop", "--help")):
+            with self.subTest(arguments=arguments):
+                result = call(*(arguments + ("--workspace", workspace)), project=workspace)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "")
         self.assertFalse(os.path.exists(os.path.join(workspace, "hooks")))
 
     def test_a_missing_reader_exits_zero_and_logs_the_error(self):
