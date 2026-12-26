@@ -5,16 +5,16 @@ The script is called by a lifecycle hook, prints one JSON document for the
 harness and always exits with code 0: also when the workspace is unreadable,
 when the status reader is missing and when its own arguments are wrong.
 
-    python -I tools/hook.py start  --workspace <dir> [--session <id>]
-    python -I tools/hook.py prompt --workspace <dir> [--session <id>]
-    python -I tools/hook.py stop   --workspace <dir> [--session <id>]
+    python -I tools/hook.py start  [--workspace <dir>] [--session <id>]
+    python -I tools/hook.py prompt [--workspace <dir>] [--session <id>]
+    python -I tools/hook.py stop   [--workspace <dir>] [--session <id>]
 
 ``--session -`` serves a harness that passes the event as a JSON document on
 standard input instead of variables: the script then reads the session
 identifier, and the directory of the session (``cwd``), from that document.
 
-``start`` (SessionStart) injects the state of the workspace: the active tasks
-and the open sessions, as the status reader resolves them. It runs on every
+``start`` (SessionStart) injects the state of the workspace: the active tasks,
+the incoming material and the open sessions, as the status reader resolves them. It runs on every
 start of a session, also after a resume or a compaction, and keeps the first
 start time of the session.
 
@@ -40,12 +40,14 @@ back when it cannot be printed. ``HOOK_LOCK_WAIT`` sets for how many seconds a
 run waits for the lock, two by default; the tests shorten it. A marker of a
 session that did not start for MARKER_DAYS days is removed.
 
-The hook is declared once for a harness and acts only in a session whose
-directory is the workspace or lies inside it. The directory comes from the
-variable a harness injects (``ZCODE_PROJECT_DIR`` or ``CLAUDE_PROJECT_DIR``),
-else from the event document on standard input (``--session -``), else from
-the working directory. In any other session the script ends at once and
-writes nothing.
+The directory of the session comes from the variable a harness injects
+(``ZCODE_PROJECT_DIR`` or ``CLAUDE_PROJECT_DIR``), else from the event document
+on standard input (``--session -``), else from the working directory. Without
+``--workspace`` the script serves the nearest workspace: the directory of the
+session, or the closest one above it, that holds ``STATUS.md``,
+``sessions/INDEX.md`` and ``projects/INDEX.md``. With ``--workspace`` it acts
+only in a session whose directory is that workspace or lies inside it. In any
+other session the script ends at once and writes nothing.
 """
 
 import argparse
@@ -64,6 +66,7 @@ PROJECT_VARIABLES = ("ZCODE_PROJECT_DIR", "CLAUDE_PROJECT_DIR")
 MARKER_DAYS = 30
 LOCK_STALE = 10  # seconds: a lock held longer than this was left behind by a run that died
 SKEW = 2  # seconds: how far ahead of the clock a journal may be stamped and still count as changed
+WORKSPACE_FILES = ("STATUS.md", "sessions/INDEX.md", "projects/INDEX.md")  # what tells that a folder is a workspace
 try:
     LOCK_WAIT = float(os.environ.get("HOOK_LOCK_WAIT", 2))
 except ValueError:
@@ -102,6 +105,18 @@ def inside(directory, workspace):
 
 def key(session_id):
     return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12]
+
+
+def workspace_above(directory):
+    """Return the nearest workspace at or above a directory, or None when there is none."""
+    current = os.path.abspath(directory)
+    while True:
+        if all(os.path.isfile(os.path.join(current, *name.split("/"))) for name in WORKSPACE_FILES):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
 
 
 def state_dir(workspace):
@@ -224,6 +239,11 @@ def start_text(summary):
     lines = ["Workspace state at session start, resolved from %s:" % summary["status"], ""]
     lines.append("Active tasks: %d" % len(summary["active_tasks"]))
     lines += ["  " + line for line in summary["active_tasks"]]
+    lines.append("")
+    lines.append("Incoming material: %d file(s) waiting" % summary["incoming"]["count"])
+    lines += ["  " + name for name in summary["incoming"]["files"]]
+    if summary["incoming"]["omitted"]:
+        lines.append("  ... and %d more" % summary["incoming"]["omitted"])
     lines.append("")
     lines.append("Open sessions: %d" % len(summary["open_sessions"]))
     lines += ["  %s  %s  %s" % (s["date"], s["session"], s["state"]) for s in summary["open_sessions"]]
@@ -360,7 +380,7 @@ class QuietParser(argparse.ArgumentParser):
 def main(argv=None):
     parser = QuietParser(description="Remind a session of the workspace protocol; never blocks.")
     parser.add_argument("event", choices=("prompt", "start", "stop"))
-    parser.add_argument("--workspace", default=".", help="workspace directory (default: current directory)")
+    parser.add_argument("--workspace", default="", help="workspace directory; without it the nearest workspace above the session is served")
     parser.add_argument("--session", help="session identifier (default: the variable a harness injects)")
     try:
         args = parser.parse_args(argv)
@@ -380,10 +400,15 @@ def main(argv=None):
         session_id = next((os.environ[name] for name in SESSION_VARIABLES if os.environ.get(name)), "")
     if session_id.startswith("${"):
         session_id = ""
-    workspace = os.path.abspath(args.workspace)
     project, source = project_directory(stated)
-    if not inside(project, workspace):  # a session of another workspace: nothing to remind, nothing to log
-        return 0
+    if args.workspace:  # a session of another workspace: nothing to remind, nothing to log
+        workspace = os.path.abspath(args.workspace)
+        if not inside(project, workspace):
+            return 0
+    else:
+        workspace = workspace_above(project)
+        if workspace is None:
+            return 0
     try:
         EVENTS[args.event](workspace, session_id, source)
     except Exception as error:  # a hook must never break a session

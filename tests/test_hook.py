@@ -417,6 +417,80 @@ class OnlyInTheWorkspace(unittest.TestCase):
         self.assertEqual(log_records(workspace)[0]["project"], "cwd")
 
 
+class AnyWorkspace(unittest.TestCase):
+    """Without ``--workspace`` the hook serves the nearest workspace above the session."""
+
+    def plain(self, event, directory, **options):
+        """Run the hook the way a harness does when its rule names no workspace."""
+        return call(event, "--session", "abc", project=directory, **options)
+
+    def test_a_session_in_the_workspace_is_served(self):
+        workspace = copy_fixtures(self)
+        result = self.plain("start", workspace)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Active tasks: 2", injected(result))
+        self.assertEqual(log_records(workspace)[0]["project"], "ZCODE_PROJECT_DIR")
+        self.assertTrue(os.path.exists(marker_path(workspace)))
+
+    def test_a_session_in_a_project_below_the_workspace_is_served_by_that_workspace(self):
+        workspace = copy_fixtures(self)
+        deep = os.path.join(workspace, "site", "src")
+        os.makedirs(deep)
+        result = self.plain("start", deep)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Active tasks: 2", injected(result))
+        self.assertTrue(os.path.exists(marker_path(workspace)))
+        self.assertFalse(os.path.exists(os.path.join(deep, "hooks")))
+
+    def test_the_nearest_workspace_wins(self):
+        outer = copy_fixtures(self)
+        inner = os.path.join(outer, "inner")
+        shutil.copytree(os.path.join(FIXTURES, "workspace"), inner)
+        result = self.plain("start", inner)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(os.path.exists(marker_path(inner)))
+        self.assertFalse(os.path.exists(os.path.join(outer, "hooks")), "the workspace above is left alone")
+
+    def test_a_folder_with_only_part_of_the_files_is_not_a_workspace(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "STATUS.md"), "w", encoding="utf-8") as handle:
+                handle.write("# Not a workspace\n")
+            os.makedirs(os.path.join(folder, "sessions"))
+            with open(os.path.join(folder, "sessions", "INDEX.md"), "w", encoding="utf-8") as handle:
+                handle.write("# Rows\n")
+            result = self.plain("start", folder)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertFalse(os.path.exists(os.path.join(folder, "hooks")))
+
+    def test_a_session_outside_every_workspace_stays_silent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for event in ("start", "stop", "prompt"):
+                result = self.plain(event, folder)
+                self.assertEqual(result.stdout, "", event)
+            self.assertFalse(os.path.exists(os.path.join(folder, "hooks")))
+
+    def test_the_directory_of_the_event_document_is_used_to_find_the_workspace(self):
+        workspace = copy_fixtures(self)
+        deep = os.path.join(workspace, "site")
+        os.makedirs(deep)
+        result = call("start", "--session", "-", cwd=tempfile.gettempdir(), stdin=document("start", cwd=deep))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Active tasks: 2", injected(result))
+        self.assertEqual(log_records(workspace)[0]["project"], "stdin:cwd")
+        self.assertTrue(os.path.exists(marker_path(workspace)))
+
+    def test_the_reminder_reaches_the_session_the_same_way(self):
+        workspace = copy_fixtures(self)
+        deep = os.path.join(workspace, "site")
+        os.makedirs(deep)
+        self.plain("start", deep)
+        age(workspace)
+        touch(workspace)
+        self.assertEqual(self.plain("stop", deep).stdout, "")
+        self.assertIn("lighthouse-check", injected(self.plain("prompt", deep)))
+
+
 class EventDocument(unittest.TestCase):
     """A harness that passes the event as a document on standard input is served with ``--session -``."""
 

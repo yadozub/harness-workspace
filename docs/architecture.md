@@ -44,6 +44,10 @@ An adapter exposes only capabilities it can prove, such as:
 
 Missing capabilities are reported explicitly. A filesystem adapter provides the baseline for projects with readable files. Harness-specific adapters may add automation without changing the information model.
 
+### Workspace kit
+
+`tools/workspace.py` makes a workspace from the templates of the repository and registers projects in it. The templates hold the protocol in its general form; a workspace made with `--like` takes the rules, the templates and the decisions of a workspace that exists. A folder is a workspace when it holds `STATUS.md`, `sessions/INDEX.md` and `projects/INDEX.md`; the reminder of a harness serves the nearest folder that does.
+
 ## Read path
 
 1. Resolve the project through the registry.

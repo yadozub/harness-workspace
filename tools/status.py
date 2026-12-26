@@ -14,7 +14,9 @@ With ``--project`` it follows the read path of docs/architecture.md:
 4. the session registry ``sessions/INDEX.md`` gives the latest handoffs.
 
 Without ``--project`` it returns the state of the workspace itself: the active
-tasks section of ``STATUS.md`` and the open sessions of the session registry.
+tasks section of ``STATUS.md``, the Markdown files waiting in ``incoming/``
+and the open sessions of the session registry. A workspace without that folder
+has nothing waiting. The folder's ``README.md`` is its note, not material.
 
 Columns, card fields and the active tasks heading are found by their labels,
 in the original wording of the workspace and in English. A cell counts as a
@@ -78,6 +80,9 @@ LINK = re.compile(r"\]\(([^)]+)\)")
 SPAN = re.compile(r"^`([^`]+)`$")
 EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,5}$")
 SEPARATOR = re.compile(r":?-{3,}:?")
+
+INCOMING_LIMIT = 5
+INCOMING_NOTE = "readme.md"
 
 
 class ReaderError(Exception):
@@ -394,6 +399,28 @@ def collect(args):
     return result
 
 
+def incoming(workspace):
+    """Return the waiting Markdown files, with their names cut to a fixed limit."""
+    folder = os.path.join(workspace, "incoming")
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        names = []
+    except OSError as error:
+        raise ReaderError(EXIT_UNREADABLE, "cannot read %s: %s" % (display(folder), error.strerror or error))
+    waiting = sorted(
+        name for name in names
+        if name.casefold().endswith(".md")
+        and name.casefold() != INCOMING_NOTE
+        and os.path.isfile(os.path.join(folder, name))
+    )
+    return {
+        "count": len(waiting),
+        "files": waiting[:INCOMING_LIMIT],
+        "omitted": max(len(waiting) - INCOMING_LIMIT, 0),
+    }
+
+
 def summarize(args):
     workspace = os.path.abspath(args.workspace)
     path = os.path.join(workspace, "STATUS.md")
@@ -405,6 +432,7 @@ def summarize(args):
         "status": display(path),
         "status_modified": stamp(path),
         "active_tasks": tasks,
+        "incoming": incoming(workspace),
         "open_sessions": newest_first([s for s in load_sessions(workspace) if s["open"]]),
     }
 
@@ -429,6 +457,12 @@ def emit(result, args):
         print("Active tasks: %s" % (len(result["active_tasks"])))
         for line in result["active_tasks"]:
             print("  " + line)
+        print()
+        print("Incoming material: %d file(s) waiting" % result["incoming"]["count"])
+        for name in result["incoming"]["files"]:
+            print("  " + name)
+        if result["incoming"]["omitted"]:
+            print("  ... and %d more" % result["incoming"]["omitted"])
         print()
         print("Open sessions: %d" % len(result["open_sessions"]))
         print_sessions(result["open_sessions"])
