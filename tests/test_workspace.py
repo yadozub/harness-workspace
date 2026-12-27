@@ -136,6 +136,13 @@ class Init(unittest.TestCase):
         self.assertIn("Active tasks: 0", result.stdout, "the line of the template that says that nothing is active is not a task")
         self.assertIn("Open sessions: 0", result.stdout)
 
+    def test_the_rules_require_stopping_work_containers_without_removing_them(self):
+        space = made_workspace(self)
+        rules = text_of(os.path.join(space, "AGENTS.md"))
+        self.assertIn("Stop containers used for local work or checks", rules)
+        self.assertIn("without removing them", rules)
+        self.assertIn("Leave them running only when this was requested in advance", rules)
+
     def test_the_skill_names_the_reader_and_the_workspace(self):
         space = made_workspace(self)
         skill = text_of(os.path.join(space, *SKILL.split("/")))

@@ -50,3 +50,4 @@ These rules hold for every agent session that works in this folder. The current 
 4. Update `STATUS.md`: close or pause the task and leave a link to the journal, and the next executor when one is known.
 5. Move lasting knowledge into `knowledge/`; the journal remains the history of the work.
 6. Leave enough context for the next agent to continue without repeating what was already checked.
+7. Stop containers used for local work or checks with `docker stop` or `docker compose stop`, without removing them. Leave them running only when this was requested in advance.
