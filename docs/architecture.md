@@ -48,6 +48,10 @@ Missing capabilities are reported explicitly. A filesystem adapter provides the 
 
 `tools/workspace.py` makes a workspace from the templates of the repository and registers projects in it. The templates hold the protocol in its general form; a workspace made with `--like` takes the rules, the templates and the decisions of a workspace that exists. A folder is a workspace when it holds `STATUS.md`, `sessions/INDEX.md` and `projects/INDEX.md`; the reminder of a harness serves the nearest folder that does.
 
+### Session tool
+
+`tools/session.py` opens and closes a session through the files of the protocol. `start` makes a journal from the template of the workspace, claims a row of the session registry and names the task in the status file; `close` completes that row, sets the state of the journal and moves the task to the last result. The judgement stays with the session: it writes the journal and decides when the work is done. The tool reads the column names of the registry, so a workspace in either language the reader knows is served.
+
 ## Read path
 
 1. Resolve the project through the registry.

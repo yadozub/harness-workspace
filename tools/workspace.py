@@ -10,9 +10,9 @@ The standard library only::
 (``AGENTS.md``), ``STATUS.md``, the registries, the two templates, the
 decision folder and ``incoming/README.md``. Each file comes from ``templates/`` of this repository and is
 written only where no file stands yet, so that a second run changes nothing.
-The skill of the status reader is installed in ``.agents/skills/status-reader/``
-of the new workspace, with the two lines under "Places" filled in: the reader
-of this repository and the new workspace.
+The skills of the status reader and of the session are installed in
+``.agents/skills/`` of the new workspace, each with the two lines under
+"Places" filled in: its tool of this repository and the new workspace.
 
 With ``--like <workspace>`` the rules come from a workspace that exists: its
 ``AGENTS.md``, its two templates and its ``decisions/`` are copied, so that a
@@ -47,8 +47,11 @@ import status  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATES = os.path.join(ROOT, "templates")
-SKILL = os.path.join(ROOT, "skills", "status-reader", "SKILL.md")
-READER = os.path.join(ROOT, "tools", "status.py")
+# the skills init installs: the folder of each, the placeholder it carries for its tool, and that tool
+SKILLS = (
+    ("status-reader", "READER_PATH", "status.py"),
+    ("workspace-session", "TOOL_PATH", "session.py"),
+)
 
 EXIT_NOT_WORKSPACE = 3
 EXIT_BAD_PROJECT = 4
@@ -144,9 +147,11 @@ def put(path, text, created, kept):
     created.append(display(path))
 
 
-def skill_text(workspace):
-    """The skill of the reader with its two places filled in."""
-    return read_text(SKILL).replace("READER_PATH", display(READER)).replace("WORKSPACE_PATH", display(workspace))
+def skill_text(workspace, skill):
+    """A skill of the repository with its two places filled in."""
+    name, placeholder, tool = skill
+    text = read_text(os.path.join(ROOT, "skills", name, "SKILL.md"))
+    return text.replace(placeholder, display(os.path.join(ROOT, "tools", tool))).replace("WORKSPACE_PATH", display(workspace))
 
 
 def init(args):
@@ -167,7 +172,8 @@ def init(args):
             path = os.path.join(like, "decisions", name)
             if os.path.isfile(path):
                 put(os.path.join(workspace, "decisions", name), read_text(path), created, kept)
-    put(os.path.join(workspace, ".agents", "skills", "status-reader", "SKILL.md"), skill_text(workspace), created, kept)
+    for skill in SKILLS:
+        put(os.path.join(workspace, ".agents", "skills", skill[0], "SKILL.md"), skill_text(workspace, skill), created, kept)
     return created, kept
 
 

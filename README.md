@@ -31,7 +31,7 @@ python -I tools/workspace.py init <dir> [--like <workspace>]
 python -I tools/workspace.py add-project <id> --directory <dir> [--workspace <dir>] [--init-status]
 ```
 
-`init` writes the rules of the protocol (`AGENTS.md`, from `templates/`), `STATUS.md`, the registries, the templates and the `decisions/` folder, and installs the skill of the reader in `<dir>/.agents/skills/status-reader/` with its two places filled in. A file that exists is kept, so the command can be run again. With `--like <workspace>` the rules, the two templates and the decisions come from a workspace that exists, and the new workspace starts under a known protocol; `STATUS.md` and the registries are new either way.
+`init` writes the rules of the protocol (`AGENTS.md`, from `templates/`), `STATUS.md`, the registries, the templates and the `decisions/` folder, and installs two skills in `<dir>/.agents/skills/`, `status-reader` and `workspace-session`, each with its two places filled in. A file that exists is kept, so the command can be run again. With `--like <workspace>` the rules, the two templates and the decisions come from a workspace that exists, and the new workspace starts under a known protocol; `STATUS.md` and the registries are new either way.
 
 `add-project` registers the folder of a project: it writes the card of the project from the card template of the workspace and appends one row to `projects/INDEX.md`. The entry point is the `AGENTS.md` of the project when it exists. The status document is `STATUS.md`, else `NEXT_STEP.md`; with `--init-status` a stub is written when the project has none. Nothing else in the project is changed, and the reader resolves the project from then on.
 
@@ -53,6 +53,19 @@ python -I -m unittest discover -s tests
 ## The reader as a skill
 
 Both observed harnesses discover a skill in `.agents/skills/` of a workspace, so one file lets a session call the reader by name instead of being told the path of the script. `init` installs `skills/status-reader/` in a new workspace and fills in the two lines under "Places": the absolute path of `tools/status.py` and the workspace folder. By hand, copy the folder to `<workspace>/.agents/skills/status-reader/` and fill in the same two lines. A session then asks for `status-reader` with an optional project ID.
+
+## Open and close a session
+
+A third script does the bookkeeping of the protocol with one command at each end of a task:
+
+```sh
+python -I tools/session.py [--workspace <dir>] start --name <name> --goal "<text>" [--project <id>[,<id>...]] [--area "<text>"] [--next "<text>"]
+python -I tools/session.py [--workspace <dir>] close --name <name> --result "<text>" --next "<text>"
+```
+
+`start` makes a journal from the journal template of the workspace with its header lines filled in, appends a row in the open state to `sessions/INDEX.md` and puts the task into the active tasks of `STATUS.md`. The session writes the body of the journal itself. `close` sets that row to the completed state with the result and the next step, sets the state line of the journal and moves the line of `STATUS.md` that points at the journal from the active tasks to the last result. Nothing else in the three files changes. A name with an open row is refused; a name whose journal exists already gets a number. Without `--workspace` the nearest workspace at or above the current directory is taken, and the column names of the registry decide in which of the two languages the reader knows the words are written.
+
+The skill of the session is installed the same way as the one of the reader: `init` puts `skills/workspace-session/` into a new workspace; by hand, copy the folder to `<workspace>/.agents/skills/workspace-session/` and fill in the two lines under "Places". A session claims its row before the first change to a shared file and closes it when the result is in the journal.
 
 ## Protocol reminder
 
