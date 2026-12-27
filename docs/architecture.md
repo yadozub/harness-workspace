@@ -46,7 +46,7 @@ Missing capabilities are reported explicitly. A filesystem adapter provides the 
 
 ### Workspace kit
 
-`tools/workspace.py` makes a workspace from the templates of the repository and registers projects in it. The templates hold the protocol in its general form; a workspace made with `--like` takes the rules, the templates and the decisions of a workspace that exists. A folder is a workspace when it holds `STATUS.md`, `sessions/INDEX.md` and `projects/INDEX.md`; the reminder of a harness serves the nearest folder that does.
+`tools/workspace.py` makes a workspace from the templates of the repository and registers projects in it: a project, a project group with `--group`, and a component of a group by its id `group/component`. The templates hold the protocol in its general form; a workspace made with `--like` takes the rules, the templates and the decisions of a workspace that exists. A folder is a workspace when it holds `STATUS.md`, `sessions/INDEX.md` and `projects/INDEX.md`; the reminder of a harness serves the nearest folder that does.
 
 ### Session tool
 

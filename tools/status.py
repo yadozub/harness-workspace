@@ -76,6 +76,8 @@ OPEN_STATES = (
 
 FIELD = re.compile(r"^-\s+([^:`]+):\s*(.*)$")
 COMPONENT = re.compile(r"^-\s+`([^`]+/[^`]+)`\s*[—–-]\s*`([^`]+)`")
+COMPONENTS_HEADING = re.compile(r"^##\s+(компоненты|components)\s*$", re.IGNORECASE)
+NOTHING_ACTIVE = re.compile(r"^[-*]\s*(?:nothing is active|no active tasks|ничего нет|активных задач нет|открытых задач нет|нет активных задач)\s*[.!]?\s*$", re.IGNORECASE)
 LINK = re.compile(r"\]\(([^)]+)\)")
 SPAN = re.compile(r"^`([^`]+)`$")
 EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,5}$")
@@ -221,11 +223,17 @@ def parse_card(text):
     return fields, components
 
 
+def declares_group(text):
+    """Tell whether a project card has a section for components, as the kit writes for a group."""
+    return any(COMPONENTS_HEADING.match(line) for line in text.splitlines())
+
+
 def load_card(workspace, row):
     if not row["card"]:
         raise ReaderError(EXIT_CAPABILITY, "project '%s' has no card in the registry" % row["id"])
     path = resolve(row["card"], os.path.join(workspace, "projects"))
-    return path, parse_card(read_text(path))
+    text = read_text(path)
+    return path, parse_card(text) + (declares_group(text),)
 
 
 def resolve_project(workspace, identifier):
@@ -240,7 +248,7 @@ def resolve_project(workspace, identifier):
         raise ReaderError(EXIT_UNKNOWN_PROJECT, "unknown project '%s'; registered: %s" % (identifier, ", ".join(projects) or "none"))
     row = projects[identifier if direct else group]
 
-    card_path, (fields, components) = load_card(workspace, row)
+    card_path, (fields, components, declared) = load_card(workspace, row)
     directory = field(fields, CARD_DIR) or row["directory"]
     if not directory:
         raise ReaderError(EXIT_CAPABILITY, "project '%s' designates no local directory" % row["id"])
@@ -257,8 +265,8 @@ def resolve_project(workspace, identifier):
         status = components[identifier]
         name = "%s / %s" % (row["name"], identifier.split("/", 1)[1])
     if not is_path(status):
-        if components:
-            raise ReaderError(EXIT_CAPABILITY, "project '%s' is a group with no single status document; request a component: %s" % (identifier, ", ".join(components)))
+        if components or declared:
+            raise ReaderError(EXIT_CAPABILITY, "project '%s' is a group with no single status document; request a component: %s" % (identifier, ", ".join(components) or "none yet"))
         raise ReaderError(EXIT_CAPABILITY, "project '%s' designates no local status document" % identifier)
 
     entry = row["entry_point"]
@@ -348,7 +356,7 @@ def handoffs(workspace, identifier, limit):
 
 
 def active_tasks(text):
-    """Return the lines of the active tasks section of the workspace status."""
+    """Return the lines of the active tasks section of the workspace status, without the line of a template that says that nothing is active."""
     lines, inside = [], False
     for line in text.splitlines():
         if line.startswith("## "):
@@ -356,7 +364,7 @@ def active_tasks(text):
                 break
             inside = bool(ACTIVE_HEADING.match(line))
             continue
-        if inside and line.strip():
+        if inside and line.strip() and not NOTHING_ACTIVE.match(line.strip()):
             lines.append(line.rstrip())
     return lines
 

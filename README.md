@@ -28,12 +28,15 @@ One command makes a workspace from a clone of the repository:
 
 ```sh
 python -I tools/workspace.py init <dir> [--like <workspace>]
-python -I tools/workspace.py add-project <id> --directory <dir> [--workspace <dir>] [--init-status]
+python -I tools/workspace.py add-project <id> --directory <dir> [--workspace <dir>] [--group] [--init-status]
+python -I tools/workspace.py add-project <group>/<component> --directory <dir> [--workspace <dir>]
 ```
 
 `init` writes the rules of the protocol (`AGENTS.md`, from `templates/`), `STATUS.md`, the registries, the templates and the `decisions/` folder, and installs two skills in `<dir>/.agents/skills/`, `status-reader` and `workspace-session`, each with its two places filled in. A file that exists is kept, so the command can be run again. With `--like <workspace>` the rules, the two templates and the decisions come from a workspace that exists, and the new workspace starts under a known protocol; `STATUS.md` and the registries are new either way.
 
 `add-project` registers the folder of a project: it writes the card of the project from the card template of the workspace and appends one row to `projects/INDEX.md`. The entry point is the `AGENTS.md` of the project when it exists. The status document is `STATUS.md`, else `NEXT_STEP.md`; with `--init-status` a stub is written when the project has none. Nothing else in the project is changed, and the reader resolves the project from then on.
+
+A folder of independent parts is registered with `--group` as a project group, which has no status document of its own. Each part is then registered as `<group>/<component>`, and one line is added to the card of the group: the component and its status document, which is its `STATUS.md`, else its `NEXT_STEP.md`, else its `AGENTS.md`. The reader resolves a part by that name, and asked for the group alone it names the parts.
 
 ## Status reader
 

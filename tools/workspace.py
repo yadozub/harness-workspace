@@ -25,13 +25,21 @@ appends one row to ``projects/INDEX.md``. Nothing of the project is changed,
 unless ``--init-status`` is given and the project has no status document: then
 a stub is written.
 
+Two more forms serve a folder of independent parts. With ``--group`` the
+project is registered as a project group: no status document is asked for, the
+row says that the status is per component, and the card gets a section for
+components. With an id of the form ``group/component`` one line is added to
+that section, the component with its status document, in the form the reader
+reads. The group must be registered already.
+
 Exit codes:
     0  done
     3  the folder is not a workspace, or a template is missing
     4  the id is not valid, the project is registered, a name would break
-       the registry, or its directory, entry point or status document is
-       missing or is not a file
-    5  the project designates no status document
+       the registry, the group of a component is not registered, the
+       component is listed already, or its directory, entry point or status
+       document is missing or is not a file
+    5  the project, or the component, designates no status document
     6  a file cannot be read or written
 """
 
@@ -88,6 +96,25 @@ CARD_LINES = (
     ("checked", ("links checked", "дата проверки ссылок")),
 )
 STATUS_NAMES = ("STATUS.md", "NEXT_STEP.md")  # the first one found is designated
+RULES = "AGENTS.md"
+COMPONENT_STATUS_NAMES = STATUS_NAMES + (RULES,)  # of a part of a group the rules file is the last resort
+# what is written for a group, in the language of the registry of the workspace
+GROUP_WORDS = {
+    "en": {
+        "row": "Per component, see the card",
+        "card": "per component, see the section below",
+        "type": "group of components",
+        "heading": "## Components",
+        "none": "None yet; one is added with add-project <group>/<component>.",
+    },
+    "ru": {
+        "row": "По компонентам, см. карточку",
+        "card": "по компонентам, см. раздел ниже",
+        "type": "группа компонентов",
+        "heading": "## Компоненты",
+        "none": "Пока нет; компонент добавляется командой add-project <группа>/<компонент>.",
+    },
+}
 
 STATUS_STUB = """# %s
 
@@ -229,6 +256,106 @@ def cell(text, what):
     return text
 
 
+def language(text):
+    """The words of a registry, by the language of the name of its column of projects."""
+    header, _ = status.parse_table(text)
+    return "ru" if status.column(header, ("проект",)) is not None else "en"
+
+
+def group_card(card, words):
+    """Return the card of a group: the filled template, and a section for its components at the end."""
+    return card.rstrip("\n") + "\n\n" + words["heading"] + "\n\n" + words["none"] + "\n"
+
+
+def with_component(card, identifier, stored, words):
+    """Return the card of a group with one line for a component, after the last line of a component."""
+    line = "- `%s` — `%s`" % (identifier, stored)
+    lines = card.splitlines()
+    listed = [index for index, item in enumerate(lines) if status.COMPONENT.match(item)]
+    if listed:
+        lines.insert(listed[-1] + 1, line)
+        return "\n".join(lines) + "\n"
+    heading = next((index for index, item in enumerate(lines) if status.COMPONENTS_HEADING.match(item)), None)
+    if heading is None:  # the card has no section for components yet: one is added at the end
+        while lines and not lines[-1].strip():
+            del lines[-1]
+        lines += ["", words["heading"], ""]
+        heading = len(lines) - 2
+    place = heading + 1
+    while place < len(lines) and not lines[place].strip():
+        place += 1
+    if place < len(lines) and lines[place] == words["none"]:
+        lines[place] = line  # the line that said that there is none yet gives way to the first
+    else:
+        lines.insert(place, line)
+    return "\n".join(lines) + "\n"
+
+
+def take_back(made):
+    """Remove the files a failed run wrote, so that a second run starts clean."""
+    for path in made:
+        if os.path.isfile(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def add_component(args, workspace, registry, text, projects):
+    """Add one component to the card of a registered group; return what was written."""
+    group, _, component = args.id.partition("/")
+    if not ID.match(component) or not ID.match(group):
+        raise KitError(EXIT_BAD_PROJECT, "component '%s' is not valid: group/component, each in lowercase letters, digits and hyphens" % args.id)
+    if group not in projects:
+        raise KitError(EXIT_BAD_PROJECT, "group '%s' is not registered; registered: %s" % (group, ", ".join(projects) or "none"))
+    row = projects[group]
+    if not row["card"]:
+        raise KitError(EXIT_BAD_PROJECT, "group '%s' has no card in the registry" % group)
+    card_path = status.resolve(row["card"], os.path.join(workspace, "projects"))
+    if not os.path.isfile(card_path):
+        raise KitError(EXIT_BAD_PROJECT, "the card of the group does not exist: %s" % display(card_path))
+    card = read_text(card_path)
+    fields, listed = status.parse_card(card)
+    if args.id in listed:
+        raise KitError(EXIT_BAD_PROJECT, "component '%s' is listed already in the card of '%s'" % (args.id, group))
+    base = status.field(fields, status.CARD_DIR) or row["directory"]  # the reader resolves the status document against it
+    if not base:
+        raise KitError(EXIT_BAD_PROJECT, "group '%s' designates no local directory" % group)
+    directory = os.path.abspath(args.directory)
+    if not os.path.isdir(directory):
+        raise KitError(EXIT_BAD_PROJECT, "the directory of the component does not exist: %s" % display(directory))
+
+    wanted = args.status or next((name for name in COMPONENT_STATUS_NAMES if os.path.isfile(os.path.join(directory, name))), "")
+    stub = None
+    if not (wanted and os.path.isfile(os.path.join(directory, wanted))):
+        if not args.init_status:
+            raise KitError(
+                EXIT_NO_STATUS if not wanted else EXIT_BAD_PROJECT,
+                "the component has no status document and no rules file; pass --status <file>, or --init-status to write a stub"
+                if not wanted
+                else "the status document of the component does not exist: %s; pass --init-status to write it"
+                % display(os.path.join(directory, wanted)),
+            )
+        wanted = wanted or STATUS_NAMES[0]
+        stub = os.path.join(directory, wanted)
+    cell(wanted, "status document")
+    stored = stored_directory(status.resolve(base, workspace), os.path.join(directory, wanted))
+    updated = with_component(card, args.id, stored, GROUP_WORDS[language(text)])
+
+    made = []
+    try:
+        if stub:
+            if os.path.isdir(stub):
+                raise KitError(EXIT_BAD_PROJECT, "the status document of the component is a folder, not a file: %s" % display(stub))
+            made.append(stub)
+            write_text(stub, STATUS_STUB % (args.id, time.strftime("%Y-%m-%d")))
+        write_text(card_path, updated, crlf=windows_ends(card_path))
+    except KitError:
+        take_back(made)
+        raise
+    return {"workspace": workspace, "group": group, "card": card_path, "stub": stub, "status": os.path.join(directory, wanted), "line": stored}
+
+
 def add_project(args):
     """Register one project; return what was written."""
     workspace = os.path.abspath(args.workspace)
@@ -240,6 +367,11 @@ def add_project(args):
         projects = status.parse_registry(text)
     except status.ReaderError as error:
         raise KitError(EXIT_NOT_WORKSPACE, "the project registry is not a registry: %s" % error)
+    words = GROUP_WORDS[language(text)]
+    if "/" in args.id:
+        if args.group:
+            raise KitError(EXIT_BAD_PROJECT, "--group is for a group; '%s' names a component" % args.id)
+        return add_component(args, workspace, registry, text, projects)
     if not ID.match(args.id):
         raise KitError(EXIT_BAD_PROJECT, "id '%s' is not valid: lowercase letters, digits and hyphens" % args.id)
     if args.id in projects:
@@ -255,39 +387,44 @@ def add_project(args):
     if entry and not os.path.isfile(os.path.join(directory, entry)):
         raise KitError(EXIT_BAD_PROJECT, "the entry point of the project does not exist: %s" % display(os.path.join(directory, entry)))
     cell(args.name, "name of the project")
+    args.type = args.type or (words["type"] if args.group else "project")
     cell(args.type, "type of the project")
     if entry:
         cell(entry, "entry point")
 
-    wanted = args.status or next((name for name in STATUS_NAMES if os.path.isfile(os.path.join(directory, name))), "")
-    stub = None
-    if not (wanted and os.path.isfile(os.path.join(directory, wanted))):
-        if not args.init_status:
-            raise KitError(
-                EXIT_NO_STATUS if not wanted else EXIT_BAD_PROJECT,
-                "the project has no status document; pass --status <file>, or --init-status to write a stub"
-                if not wanted
-                else "the status document of the project does not exist: %s; pass --init-status to write it"
-                % display(os.path.join(directory, wanted)),
-            )
-        wanted = wanted or STATUS_NAMES[0]
-        stub = os.path.join(directory, wanted)
-    cell(wanted, "status document")
+    wanted, stub = "", None
+    if not args.group:  # a group has no status document of its own: each component has one
+        wanted = args.status or next((name for name in STATUS_NAMES if os.path.isfile(os.path.join(directory, name))), "")
+        if not (wanted and os.path.isfile(os.path.join(directory, wanted))):
+            if not args.init_status:
+                raise KitError(
+                    EXIT_NO_STATUS if not wanted else EXIT_BAD_PROJECT,
+                    "the project has no status document; pass --status <file>, or --init-status to write a stub"
+                    if not wanted
+                    else "the status document of the project does not exist: %s; pass --init-status to write it"
+                    % display(os.path.join(directory, wanted)),
+                )
+            wanted = wanted or STATUS_NAMES[0]
+            stub = os.path.join(directory, wanted)
+        cell(wanted, "status document")
 
     stored = stored_directory(workspace, directory)
     today = time.strftime("%Y-%m-%d")
     values = {
         "id": "`%s`" % args.id,
         "directory": "`%s`" % stored,
-        "status": wanted,
+        "status": words["card"] if args.group else wanted,
         "type": args.type,
         "registered": today,
         "checked": today,
     }
     template = os.path.join(workspace, "projects", "TEMPLATE.md")
     template = read_text(template) if os.path.isfile(template) else read_text(os.path.join(TEMPLATES, "projects", "TEMPLATE.md"))
+    card = fill_card(template, values)
+    if args.group:
+        card = group_card(card, words)
     row = "| `%s` | %s | `%s` | [Card](%s.md) | %s | %s |" % (
-        args.id, args.name, stored, args.id, "`%s`" % entry if entry else "not designated", wanted)
+        args.id, args.name, stored, args.id, "`%s`" % entry if entry else "not designated", wanted or words["row"])
     updated = append_row(text, row)
     if updated is None:
         raise KitError(EXIT_NOT_WORKSPACE, "the project registry has no table to add a row to")
@@ -300,15 +437,10 @@ def add_project(args):
             made.append(stub)
             write_text(stub, STATUS_STUB % (args.name, today))
         made.append(card_path)
-        write_text(card_path, fill_card(template, values))
+        write_text(card_path, card)
         write_text(registry, updated, crlf=windows_ends(registry))
     except KitError:
-        for path in made:  # a file this run wrote is taken back, so that a second run starts clean
-            if os.path.isfile(path):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+        take_back(made)
         raise
     return {
         "workspace": workspace,
@@ -316,7 +448,8 @@ def add_project(args):
         "registry": registry,
         "stub": stub,
         "entry": entry,
-        "status": os.path.join(directory, wanted),
+        "status": os.path.join(directory, wanted) if wanted else "",
+        "group": args.group,
     }
 
 
@@ -326,15 +459,16 @@ def main(argv=None):
     new = commands.add_parser("init", help="make a workspace in a folder")
     new.add_argument("directory")
     new.add_argument("--like", default="", help="a workspace whose rules, templates and decisions are copied")
-    add = commands.add_parser("add-project", help="register a project in a workspace")
-    add.add_argument("id")
-    add.add_argument("--directory", required=True, help="the folder of the project")
+    add = commands.add_parser("add-project", help="register a project, a project group or a component of a group in a workspace")
+    add.add_argument("id", help="the id of the project; group/component for a component of a registered group")
+    add.add_argument("--directory", required=True, help="the folder of the project, or of the component")
     add.add_argument("--workspace", default=".", help="workspace directory (default: current directory)")
     add.add_argument("--name", default="", help="name of the project (default: the id)")
     add.add_argument("--entry", default="", help="the file a session reads first, relative to the project (default: AGENTS.md when it exists)")
-    add.add_argument("--status", default="", help="the status document of the project, relative to the project (default: STATUS.md, else NEXT_STEP.md)")
-    add.add_argument("--init-status", action="store_true", help="write a stub status document when the project has none")
-    add.add_argument("--type", default="project", help="type of the project, for its card (default: project)")
+    add.add_argument("--status", default="", help="the status document of the project, relative to the project (default: STATUS.md, else NEXT_STEP.md; for a component else AGENTS.md)")
+    add.add_argument("--init-status", action="store_true", help="write a stub status document when the project, or the component, has none")
+    add.add_argument("--type", default="", help="type of the project, for its card (default: project, or group of components with --group)")
+    add.add_argument("--group", action="store_true", help="register a project group: its parts are registered as group/component")
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -355,11 +489,22 @@ def main(argv=None):
         else:
             args.name = args.name or args.id
             written = add_project(args)
-            print("Registered '%s' in %s" % (args.id, display(written["workspace"])))
+            if "line" in written:
+                print("Component '%s' added to the card of '%s' in %s" % (args.id, written["group"], display(written["workspace"])))
+            else:
+                print("Registered '%s' in %s" % (args.id, display(written["workspace"])))
             print("Card:    %s" % display(written["card"]))
-            print("Entry:   %s" % (written["entry"] or "not designated"))
-            print("Status:  %s%s" % (display(written["status"]), " (a stub was written)" if written["stub"] else ""))
-            print("Next: describe the project in its card, and its current task in the status document.")
+            if "line" in written:
+                print("Status:  %s%s" % (display(written["status"]), " (a stub was written)" if written["stub"] else ""))
+                print("Line:    `%s`" % written["line"])
+                print("Next: ask for the component as %s; the entry point is the one of the group." % args.id)
+            else:
+                print("Entry:   %s" % (written["entry"] or "not designated"))
+                print("Status:  %s%s" % (display(written["status"]) if written["status"] else "per component, in the card", " (a stub was written)" if written["stub"] else ""))
+                if written["group"]:
+                    print("Next: register each part with add-project %s/<component> --directory <dir>." % args.id)
+                else:
+                    print("Next: describe the project in its card, and its current task in the status document.")
     except KitError as error:
         print("error: %s" % error, file=sys.stderr)
         return error.code

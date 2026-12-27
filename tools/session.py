@@ -53,7 +53,6 @@ TEXT = re.compile(r"^[^|\r\n]+$")  # what goes into a cell of the session regist
 TITLE = re.compile(r"^#\s*<[^>]*>\s*$")
 UPDATED = re.compile(r"^(Обновлено|Updated):\s*(\S+)(.*)$")
 STATE_LINE = re.compile(r"^(-\s*)(статус|state|status)(\s*:\s*).*$", re.IGNORECASE | re.MULTILINE)
-NOTHING_ACTIVE = re.compile(r"^-\s*(?:nothing is active|no active tasks|ничего нет|активных задач нет|нет активных задач)\s*[.!]?\s*$", re.IGNORECASE)
 NOTHING_RECORDED = re.compile(r"^nothing is recorded yet\s*[.!]?\s*$", re.IGNORECASE)
 DATE_LENGTH = len("YYYY-MM-DD")
 
@@ -206,7 +205,7 @@ def add_active(text, line, date):
     for item in lines:
         if item.startswith("## "):
             section = "active" if ACTIVE_HEADING.match(item) else None
-        elif section == "active" and NOTHING_ACTIVE.match(item.strip()):
+        elif section == "active" and status.NOTHING_ACTIVE.match(item.strip()):
             continue
         kept.append(item)
     for index, item in enumerate(kept):

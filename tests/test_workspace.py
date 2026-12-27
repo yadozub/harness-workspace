@@ -41,6 +41,11 @@ RUSSIAN_CARD = """# <Название проекта>
 
 <Краткое описание проекта.>
 """
+RUSSIAN_REGISTRY = (
+    "# Реестр проектов\n\n"
+    "| ID | Проект | Локальный каталог | Карточка | Обязательная точка входа | Локальный статус |\n"
+    "|---|---|---|---|---|---|\n"
+)
 
 
 def call(script, *arguments):
@@ -86,6 +91,15 @@ def project(folder, name="site", rules=True, status="STATUS.md"):
     return path
 
 
+def part(folder, name, *documents):
+    """Make the folder of a component with its rules file and the status documents that are named."""
+    path = os.path.join(folder, name)
+    write(os.path.join(path, "AGENTS.md"), "# Rules of %s\n" % name)
+    for document in documents:
+        write(os.path.join(path, document), "# %s\n\n## Active tasks\n\n- Nothing is active.\n" % name)
+    return path
+
+
 def snapshot(folder):
     """The bytes of every file under a folder, by relative path."""
     files = {}
@@ -119,7 +133,7 @@ class Init(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(space, *relative.split("/"))), relative)
         result = reader(space)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Active tasks: 1", result.stdout)
+        self.assertIn("Active tasks: 0", result.stdout, "the line of the template that says that nothing is active is not a task")
         self.assertIn("Open sessions: 0", result.stdout)
 
     def test_the_skill_names_the_reader_and_the_workspace(self):
@@ -277,7 +291,7 @@ class AddProject(unittest.TestCase):
 
     def test_the_id_must_be_short_and_stable(self):
         site = project(self.space)
-        for identifier in ("Site", "my/site", "site ", "my.site"):
+        for identifier in ("Site", "my_site", "site ", "my.site"):  # the form with a slash is a component, see AddGroup
             with self.subTest(identifier=identifier):
                 self.assertEqual(self.add(identifier, site).returncode, 4)
         self.assertEqual(self.rows(), [])
@@ -390,6 +404,180 @@ class AddProject(unittest.TestCase):
         fixed = self.add("site", site, "--status", "sub/STATUS.md", "--init-status")
         self.assertEqual(fixed.returncode, 0, fixed.stderr)
         self.assertEqual(reader(self.space, "site").returncode, 0, "a second run starts clean")
+
+
+class AddGroup(unittest.TestCase):
+    """A project group and its components are registered by the command that registers a project."""
+
+    def setUp(self):
+        self.folder = scratch(self)
+        self.space = made_workspace(self, self.folder)
+        self.registry = os.path.join(self.space, "projects", "INDEX.md")
+
+    def add(self, identifier, directory, *options):
+        return kit("add-project", identifier, "--directory", directory, "--workspace", self.space, *options)
+
+    def card(self, name):
+        return text_of(os.path.join(self.space, "projects", name + ".md"))
+
+    def rows(self):
+        return [line for line in text_of(self.registry).splitlines() if line.startswith("| `")]
+
+    def group(self, *options):
+        """Register a group whose folder holds a rules file and nothing else; return the folder."""
+        harbor = part(self.space, "harbor")
+        result = self.add("harbor", harbor, "--group", *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return harbor
+
+    def test_a_group_is_registered_without_a_status_document(self):
+        harbor = self.group()
+        self.assertEqual(self.rows(), ["| `harbor` | harbor | `harbor` | [Card](harbor.md) | `AGENTS.md` | Per component, see the card |"])
+        card = self.card("harbor")
+        for line in (
+            "- ID: `harbor`",
+            "- Local directory: `harbor`",
+            "- Local status document: per component, see the section below",
+            "- Type: group of components",
+        ):
+            self.assertIn(line, card)
+        self.assertTrue(card.endswith("\n\n## Components\n\nNone yet; one is added with add-project <group>/<component>.\n"), card)
+        self.assertFalse(os.path.exists(os.path.join(harbor, "STATUS.md")), "no stub is written into the folder of the group")
+        asked = reader(self.space, "harbor")
+        self.assertEqual(asked.returncode, 5)
+        self.assertIn("is a group with no single status document; request a component: none yet", asked.stderr)
+
+    def test_the_type_of_a_group_can_be_named(self):
+        self.group("--type", "archive", "--name", "The Harbor")
+        self.assertIn("- Type: archive", self.card("harbor"))
+        self.assertEqual(self.rows(), ["| `harbor` | The Harbor | `harbor` | [Card](harbor.md) | `AGENTS.md` | Per component, see the card |"])
+
+    def test_a_component_is_added_to_the_card_and_resolved_by_the_reader(self):
+        self.group()
+        lighthouse = part(self.space, os.path.join("harbor", "lighthouse"))
+        result = self.add("harbor/lighthouse", lighthouse)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Component 'harbor/lighthouse' added to the card of 'harbor' in", result.stdout)
+        self.assertIn("Line:    `lighthouse/AGENTS.md`\n", result.stdout)
+        card = self.card("harbor")
+        self.assertIn("- `harbor/lighthouse` — `lighthouse/AGENTS.md`", card)
+        self.assertNotIn("None yet", card, "the line that said that there is none yet gives way")
+        shown = reader(self.space, "harbor/lighthouse")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn("Project:  harbor/lighthouse (harbor / lighthouse)", shown.stdout)
+        self.assertIn("Status:   %s/AGENTS.md" % slashes(lighthouse), shown.stdout)
+        self.assertIn("Entry:    %s" % slashes(os.path.join(self.space, "harbor", "AGENTS.md")), shown.stdout)
+        asked = reader(self.space, "harbor")
+        self.assertEqual(asked.returncode, 5)
+        self.assertIn("request a component: harbor/lighthouse", asked.stderr)
+        self.assertEqual(len(self.rows()), 1, "a component is not a row of the registry")
+
+    def test_the_status_document_of_a_part_is_its_status_then_next_step_then_its_rules_file(self):
+        self.group()
+        first = part(self.space, os.path.join("harbor", "first"), "STATUS.md", "NEXT_STEP.md")
+        second = part(self.space, os.path.join("harbor", "second"), "NEXT_STEP.md")
+        named = part(self.space, os.path.join("harbor", "named"), "STATUS.md")
+        write(os.path.join(named, "CURRENT.md"), "# Current\n")
+        for identifier, folder, options in (("harbor/first", first, ()), ("harbor/second", second, ()), ("harbor/named", named, ("--status", "CURRENT.md"))):
+            with self.subTest(identifier=identifier):
+                self.assertEqual(self.add(identifier, folder, *options).returncode, 0)
+        card = self.card("harbor")
+        self.assertIn("- `harbor/first` — `first/STATUS.md`", card)
+        self.assertIn("- `harbor/second` — `second/NEXT_STEP.md`", card)
+        self.assertIn("- `harbor/named` — `named/CURRENT.md`", card)
+        self.assertEqual(reader(self.space, "harbor/second").returncode, 0)
+
+    def test_a_component_outside_of_the_group_is_kept_by_its_absolute_path(self):
+        self.group()
+        pier = part(self.folder, "elsewhere")
+        self.assertEqual(self.add("harbor/pier", pier).returncode, 0)
+        self.assertIn("- `harbor/pier` — `%s`" % slashes(os.path.join(pier, "AGENTS.md")), self.card("harbor"))
+        self.assertIn("Status:   %s" % slashes(os.path.join(pier, "AGENTS.md")), reader(self.space, "harbor/pier").stdout)
+
+    def test_a_component_line_written_by_hand_is_kept_and_the_new_one_follows_it(self):
+        self.group()
+        written = (
+            "# Harbor\n\n- ID: `harbor`\n- Local directory: `harbor`\n\n"
+            "## Local entry points\n\nThe status documents of the parts, in the wording of a card written by hand\n\n"
+            "- `harbor/lighthouse` — `lighthouse/STATUS.md`;\n\n## Limits\n\n<Nothing so far.>\n"
+        )
+        write(os.path.join(self.space, "projects", "harbor.md"), written)
+        part(self.space, os.path.join("harbor", "lighthouse"), "STATUS.md")
+        pier = part(self.space, os.path.join("harbor", "pier"))
+        self.assertEqual(self.add("harbor/pier", pier).returncode, 0)
+        self.assertEqual(
+            self.card("harbor"),
+            written.replace("— `lighthouse/STATUS.md`;\n", "— `lighthouse/STATUS.md`;\n- `harbor/pier` — `pier/AGENTS.md`\n"),
+            "the new line follows the last line of a component, and nothing else changes",
+        )
+
+    def test_refusals_change_nothing(self):
+        self.group()
+        lighthouse = part(self.space, os.path.join("harbor", "lighthouse"))
+        self.assertEqual(self.add("harbor/lighthouse", lighthouse).returncode, 0)
+        bare = os.path.join(self.space, "harbor", "bare")
+        os.makedirs(bare)
+        before = snapshot(self.space)
+        cases = (
+            ("ghost/pier", lighthouse, (), 4, "is not registered"),
+            ("harbor/lighthouse", lighthouse, (), 4, "listed already"),
+            ("harbor/Light", lighthouse, (), 4, "is not valid"),
+            ("harbor/a/b", lighthouse, (), 4, "is not valid"),
+            ("harbor/", lighthouse, (), 4, "is not valid"),
+            ("harbor/pier", os.path.join(self.folder, "missing"), (), 4, "does not exist"),
+            ("harbor/bare", bare, (), 5, "--init-status"),
+            ("harbor/bare", bare, ("--status", "CURRENT.md"), 4, "does not exist"),
+            ("harbor/lighthouse", lighthouse, ("--group",), 4, "--group is for a group"),
+        )
+        for identifier, folder, options, code, message in cases:
+            with self.subTest(identifier=identifier, options=options):
+                result = self.add(identifier, folder, *options)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(message, result.stderr)
+        self.assertEqual(snapshot(self.space), before)
+
+    def test_a_stub_is_written_for_a_component_only_when_asked_for(self):
+        self.group()
+        bare = os.path.join(self.space, "harbor", "bare")
+        os.makedirs(bare)
+        result = self.add("harbor/bare", bare, "--init-status")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("(a stub was written)", result.stdout)
+        stub = text_of(os.path.join(bare, "STATUS.md"))
+        self.assertIn("# harbor/bare", stub)
+        self.assertIn(time.strftime("%Y-%m-%d"), stub)
+        self.assertIn("- `harbor/bare` — `bare/STATUS.md`", self.card("harbor"))
+        self.assertEqual(reader(self.space, "harbor/bare").returncode, 0)
+
+    def test_a_russian_workspace_gets_the_words_of_its_language(self):
+        write(self.registry, RUSSIAN_REGISTRY)
+        write(os.path.join(self.space, "projects", "TEMPLATE.md"), RUSSIAN_CARD)
+        self.group("--name", "Гавань")
+        self.assertEqual(self.rows(), ["| `harbor` | Гавань | `harbor` | [Card](harbor.md) | `AGENTS.md` | По компонентам, см. карточку |"])
+        for line in (
+            "- Локальный статусный документ: по компонентам, см. раздел ниже",
+            "- Тип: группа компонентов",
+            "## Компоненты",
+            "Пока нет; компонент добавляется командой add-project <группа>/<компонент>.",
+        ):
+            self.assertIn(line, self.card("harbor"))
+        lighthouse = part(self.space, os.path.join("harbor", "lighthouse"))
+        self.assertEqual(self.add("harbor/lighthouse", lighthouse).returncode, 0)
+        self.assertIn("- `harbor/lighthouse` — `lighthouse/AGENTS.md`", self.card("harbor"))
+        self.assertNotIn("Пока нет", self.card("harbor"))
+        self.assertEqual(reader(self.space, "harbor/lighthouse").returncode, 0)
+        asked = reader(self.space, "harbor")
+        self.assertEqual(asked.returncode, 5)
+        self.assertIn("request a component: harbor/lighthouse", asked.stderr)
+
+    def test_the_line_ends_of_the_card_are_kept(self):
+        self.group()
+        path = os.path.join(self.space, "projects", "harbor.md")
+        write(path, text_of(path).replace("\n", "\r\n"), newline="")
+        pier = part(self.space, os.path.join("harbor", "pier"))
+        self.assertEqual(self.add("harbor/pier", pier).returncode, 0)
+        self.assertNotIn(b"\n", bytes_of(path).replace(b"\r\n", b""), "every line still ends with CRLF")
+        self.assertIn("- `harbor/pier` — `pier/AGENTS.md`", self.card("harbor"))
 
 
 if __name__ == "__main__":

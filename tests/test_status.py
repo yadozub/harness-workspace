@@ -112,6 +112,16 @@ class ProjectGroup(unittest.TestCase):
         self.assertIn("not listed in the card of 'harbor'", result.stderr)
         self.assertIn("harbor/lighthouse, harbor/pier", result.stderr)
 
+    def test_a_group_with_no_component_yet_is_named_as_a_group(self):
+        folder = copy_fixtures(self)
+        card = os.path.join(folder, "workspace", "projects", "harbor.md")
+        with open(card, "w", encoding="utf-8", newline="\n") as handle:  # as the kit writes it for a group
+            handle.write("# Harbor\n\n- ID: `harbor`\n\n## Components\n\nNone yet; one is added with add-project <group>/<component>.\n")
+        result = run("--project", "harbor", workspace=os.path.join(folder, "workspace"))
+        self.assertEqual(result.returncode, EXIT_CAPABILITY)
+        self.assertIn("is a group with no single status document; request a component: none yet", result.stderr)
+        self.assertEqual(result.stdout, "")
+
 
 class WorkspaceState(unittest.TestCase):
     """Without --project the reader returns the state of the whole workspace."""
@@ -131,6 +141,20 @@ class WorkspaceState(unittest.TestCase):
         self.assertEqual(len(data["active_tasks"]), 2)
         self.assertEqual([s["session"] for s in data["open_sessions"]], ["borealis-start", "lighthouse-check"])
         self.assertTrue(data["open_sessions"][0]["open"])
+
+    def test_the_line_that_says_that_nothing_is_active_is_not_a_task(self):
+        folder = copy_fixtures(self)
+        path = os.path.join(folder, "workspace", "STATUS.md")
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("# Current state\n\n## Active tasks\n\n- Nothing is active.\n\n## Last result\n\nNothing is recorded yet.\n")
+        workspace = os.path.join(folder, "workspace")
+        result = run(workspace=workspace)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Active tasks: 0", result.stdout)
+        self.assertEqual(json.loads(run("--json", workspace=workspace).stdout)["active_tasks"], [])
+        self.assertEqual(status.active_tasks("## Активные задачи\n\n- Ничего нет.\n- Открытых задач нет.\n"), [])
+        kept = status.active_tasks("## Active tasks\n\n- Nothing is active in the forum this week.\n")
+        self.assertEqual(kept, ["- Nothing is active in the forum this week."], "a task that merely starts with those words is a task")
 
     def test_missing_workspace_status(self):
         folder = copy_fixtures(self)
@@ -229,6 +253,12 @@ class OriginalWording(unittest.TestCase):
         self.assertEqual(fields["локальный каталог"], "`../mayak`")
         self.assertEqual(components["mayak/lamp"], "lamp/STATUS.md")
         self.assertEqual(components["mayac/alarm"], "alarm/STATUS.md")
+
+    def test_a_section_for_components_is_found_by_its_russian_heading(self):
+        self.assertFalse(status.declares_group(self.CARD), "a card with component lines and no section is a group by its lines")
+        self.assertTrue(status.declares_group("# Маяк\n\n## Компоненты\n\nПока нет.\n"))
+        self.assertTrue(status.declares_group("# Harbor\n\n## components\n"), "the heading is found in any case of its letters")
+        self.assertFalse(status.declares_group("# Маяк\n\n## Компоненты проекта\n"), "a heading with more words is not the section of the kit")
 
     def test_session_rows_tags_and_russian_open_state(self):
         survey, lamp = status.parse_sessions(self.SESSIONS)
