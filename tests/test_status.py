@@ -44,6 +44,47 @@ def copy_fixtures(case):
     return folder
 
 
+FAKE_ENGINE = """import os, sys, time
+folder = os.path.dirname(os.path.abspath(__file__))
+open(os.path.join(folder, "engine.called"), "w").close()
+mode = os.environ.get("FAKE_ENGINE", "listed")
+if mode == "hang":
+    time.sleep(5)
+if mode == "down":
+    sys.stderr.write("error during connect: open //./pipe/enginePipe: The system cannot find the file specified\\n")
+    sys.exit(1)
+if mode == "error":
+    sys.stderr.write("something else went wrong\\nmore detail\\n")
+    sys.exit(1)
+print("forum-stand\\tUp 2 hours\\t0.0.0.0:8080->80/tcp")
+print("site\\tExited (0) 3 days ago\\t")
+"""
+
+
+def slashes(path):
+    return path.replace(os.sep, "/")
+
+
+def marker(space):
+    """The file the scripted engine leaves when it is called."""
+    return os.path.join(os.path.dirname(space), "engine.called")
+
+
+def write_setup(case, engine=True):
+    """Give a copy of the fixtures a setup file with a scripted engine; return the workspace and the engine line."""
+    folder = copy_fixtures(case)
+    script = os.path.join(folder, "fake_engine.py")
+    with open(script, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(FAKE_ENGINE)
+    engine_line = '- engine: "%s" "%s"\n' % (slashes(sys.executable), slashes(script)) if engine else ""
+    with open(os.path.join(folder, "workspace", "SETUP.md"), "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(
+            "# Setup\n\n" + engine_line + "\n## common\n\n- docker desktop: started by hand\n\n"
+            "## atlas\n\n- stand: docker compose -f atlas/compose.yaml up -d\n\n## harbor\n\n- pier: port 8081\n"
+        )
+    return os.path.join(folder, "workspace"), '"%s" "%s"' % (slashes(sys.executable), slashes(script))
+
+
 class IndependentProject(unittest.TestCase):
     def test_resolves_card_status_and_latest_handoffs(self):
         result = run("--project", "atlas")
@@ -450,6 +491,147 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(list(projects), ["atlas", "borealis", "harbor"])
         _fields, components = status.parse_card(text_of(os.path.join(WORKSPACE, "projects", "harbor.md")))
         self.assertEqual(list(components), ["harbor/lighthouse", "harbor/pier"])
+
+
+class SetupOfTheWorkspace(unittest.TestCase):
+    def test_the_whole_file_and_the_containers_are_shown_for_the_workspace(self):
+        space, _engine = write_setup(self)
+        result = run(workspace=space)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Setup:    ", result.stdout)
+        self.assertIn("  ## common\n  - docker desktop: started by hand", result.stdout)
+        self.assertIn("  ## atlas\n  - stand: docker compose -f atlas/compose.yaml up -d", result.stdout)
+        self.assertIn("Containers: 1 running, 1 stopped\n  forum-stand  Up 2 hours  0.0.0.0:8080->80/tcp", result.stdout)
+        self.assertNotIn("Exited", result.stdout)
+        self.assertTrue(os.path.exists(marker(space)), "the scripted engine was called")
+
+    def test_a_project_sees_its_section_and_a_component_the_section_of_its_group(self):
+        space, _engine = write_setup(self)
+        atlas = run("--project", "atlas", workspace=space)
+        self.assertIn("  ## atlas\n", atlas.stdout)
+        self.assertNotIn("## common", atlas.stdout)
+        self.assertIn("Containers: 1 running, 1 stopped", atlas.stdout)
+        component = run("--project", "harbor/lighthouse", workspace=space)
+        self.assertIn("  ## harbor\n  - pier: port 8081", component.stdout)
+        self.assertNotIn("## atlas", component.stdout)
+        bare = run("--project", "borealis", workspace=space)
+        self.assertNotIn("Setup:", bare.stdout)
+        self.assertIn("Containers: 1 running, 1 stopped", bare.stdout)
+
+    def test_without_a_file_nothing_is_said(self):
+        result = run()
+        self.assertNotIn("Setup:", result.stdout)
+        self.assertNotIn("Containers:", result.stdout)
+        data = json.loads(run("--json").stdout)
+        self.assertIsNone(data["setup"]["path"])
+        self.assertIsNone(data["containers"])
+
+    def test_without_an_engine_line_the_engine_is_not_called(self):
+        space, _engine = write_setup(self, engine=False)
+        result = run(workspace=space)
+        self.assertIn("Setup:    ", result.stdout)
+        self.assertNotIn("Containers:", result.stdout)
+        self.assertFalse(os.path.exists(marker(space)), "the engine was called without a line naming it")
+        self.assertIsNone(json.loads(run("--json", workspace=space).stdout)["containers"])
+
+    def test_every_state_of_the_engine_has_its_line(self):
+        def answering(code, out, err):
+            return lambda command, timeout: (code, out, err)
+
+        def raising(error):
+            def refuse(command, timeout):
+                raise error
+            return refuse
+
+        def lines(engine, run=None):
+            return status.container_lines(status.container_state(engine, run=run))
+
+        self.assertEqual(lines("engine", raising(FileNotFoundError())), ["Containers: no container engine on PATH"])
+        self.assertEqual(
+            lines("engine", answering(1, "", "error during connect: open //./pipe/enginePipe")),
+            ["Containers: the engine is installed but not running: error during connect: open //./pipe/enginePipe"],
+        )
+        self.assertEqual(lines("engine", answering(1, "", "something else went wrong\nmore detail")), ["Containers: the engine answered with an error: something else went wrong"])
+        self.assertEqual(lines("engine", raising(subprocess.TimeoutExpired("engine", 5))), ["Containers: the engine did not answer in 5 seconds"])
+        self.assertEqual(lines("engine", raising(PermissionError(13, "denied"))), ["Containers: the engine could not be run: PermissionError: [Errno 13] denied"])
+        many = lines("engine", answering(0, "".join("c%d\tUp\tp%d\n" % (number, number) for number in range(31)), ""))
+        self.assertEqual(many[0], "Containers: 31 running, 0 stopped")
+        self.assertEqual(many[-1], "  ... and 1 more running")
+        self.assertEqual(lines("engine", answering(0, "site\tExited (0) 3 days ago\t\n", "")), ["Containers: 0 running, 1 stopped"])
+        broken = status.container_state('"unbalanced')
+        self.assertEqual(broken["state"], "error")
+        self.assertTrue(broken["detail"].startswith("the engine line cannot be read"))
+
+    def test_a_real_engine_that_hangs_is_absent_or_cannot_be_run_is_left_alone(self):
+        space, engine = write_setup(self)
+        previous = os.environ.get("FAKE_ENGINE")
+        os.environ["FAKE_ENGINE"] = "hang"
+        try:
+            self.assertEqual(status.container_state(engine, timeout=0.3)["state"], "silent")
+        finally:
+            if previous is None:
+                del os.environ["FAKE_ENGINE"]
+            else:
+                os.environ["FAKE_ENGINE"] = previous
+        absent = slashes(os.path.join(os.path.dirname(space), "no-such-engine"))
+        with open(os.path.join(space, "SETUP.md"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write('# Setup\n\n- engine: "%s"\n\n## common\n\n- nothing else\n' % absent)
+        result = run(workspace=space)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Containers: no container engine on PATH", result.stdout)
+        with open(os.path.join(space, "SETUP.md"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write('# Setup\n\n- engine: "%s"\n\n## common\n\n- nothing else\n' % slashes(os.path.dirname(space)))
+        result = run(workspace=space)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Containers: the engine could not be run: ", result.stdout)
+
+    def test_an_engine_that_is_down_or_failing_is_named(self):
+        space, _engine = write_setup(self)
+
+        def call(mode):
+            command = [sys.executable, "-I", READER, "--workspace", space]
+            return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=dict(os.environ, FAKE_ENGINE=mode)).stdout
+
+        self.assertIn("Containers: the engine is installed but not running: error during connect:", call("down"))
+        self.assertIn("Containers: the engine answered with an error: something else went wrong", call("error"))
+        self.assertNotIn("more detail", call("error"))
+
+    def test_a_file_that_cannot_be_read_is_named_and_the_reader_goes_on(self):
+        space, _engine = write_setup(self)
+        with open(os.path.join(space, "SETUP.md"), "wb") as handle:
+            handle.write(b"\xff\xfe\x00bad")
+        result = run(workspace=space)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Setup:    cannot be read: cannot read", result.stdout)
+        self.assertNotIn("Containers:", result.stdout)
+
+    def test_the_file_is_cut_to_forty_lines_unless_full_is_asked(self):
+        space, _engine = write_setup(self, engine=False)
+        with open(os.path.join(space, "SETUP.md"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("# Setup\n\n## common\n\n" + "".join("- line %d\n" % number for number in range(1, 46)))
+        short = run(workspace=space)
+        self.assertIn("... 40 of 46 lines shown; use --full", short.stdout)
+        self.assertNotIn("  - line 41\n", short.stdout)
+        full = run("--full", workspace=space)
+        self.assertIn("  - line 45", full.stdout)
+        self.assertNotIn("lines shown", full.stdout)
+
+    def test_the_engine_line_may_use_the_russian_word(self):
+        space, _engine = write_setup(self)
+        path = os.path.join(space, "SETUP.md")
+        text = text_of(path)
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text.replace("- engine:", "- движок:"))
+        self.assertIn("Containers: 1 running, 1 stopped", run(workspace=space).stdout)
+
+    def test_json_holds_the_setup_and_the_containers(self):
+        space, _engine = write_setup(self)
+        data = json.loads(run("--json", workspace=space).stdout)
+        self.assertTrue(data["setup"]["path"].endswith("SETUP.md"))
+        self.assertEqual(data["setup"]["total_lines"], 7)
+        self.assertTrue(data["setup"]["engine"].startswith('"'))
+        self.assertEqual(data["containers"]["state"], "listed")
+        self.assertEqual(data["containers"]["items"][0], ["forum-stand", "Up 2 hours", "0.0.0.0:8080->80/tcp"])
 
 
 if __name__ == "__main__":

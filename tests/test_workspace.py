@@ -150,6 +150,12 @@ class Init(unittest.TestCase):
         self.assertIn("names the role of your side", rules)
         self.assertIn("direct instruction", rules)
 
+    def test_the_rules_tell_a_session_to_keep_the_setup_of_the_workspace(self):
+        space = made_workspace(self)
+        rules = text_of(os.path.join(space, "AGENTS.md"))
+        self.assertIn("read `SETUP.md` of the workspace and keep it true", rules)
+        self.assertIn("the value of a secret never does", rules)
+
     def test_the_skill_names_the_reader_and_the_workspace(self):
         space = made_workspace(self)
         skill = text_of(os.path.join(space, *SKILL.split("/")))

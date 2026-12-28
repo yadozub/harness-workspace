@@ -29,6 +29,7 @@ These rules hold for every agent session that works in this folder. The current 
 - Keep only your own journal. Record significant intermediate results, causes that were found and changes of plan; do not store ordinary reasoning or a retelling of commands.
 - Carry lasting facts, agreements and ways of solving a task into the thematic files of `knowledge/`. For each note give the date, the source and its state: `Checked`, `Assumed` or `Outdated`.
 - Confirm technical statements by code, commands, tests or sources. When a check is not possible, say so.
+- Before a service is started or stopped, read `SETUP.md` of the workspace and keep it true: a service, its port, its data store and the command that starts or stops it belong there, and the value of a secret never does.
 - When material is added or changed, update `knowledge/INDEX.md`.
 - Record architectural and organisational decisions in `decisions/NNNN-<topic>.md`. A decision that replaces an older one goes into its own file and links to it.
 - Never save passwords, tokens, keys or the content of secret files. Record only what is needed to set things up.

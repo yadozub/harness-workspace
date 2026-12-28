@@ -151,6 +151,51 @@ class Start(unittest.TestCase):
         self.assertTrue(records[0]["ok"])
         self.assertNotIn("abc", json.dumps(records), "the identifier is stored as a hash only")
 
+    def test_the_summary_carries_the_setup_and_the_containers(self):
+        workspace = copy_fixtures(self)
+        script = os.path.join(os.path.dirname(workspace), "fake_engine.py")
+        with open(script, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(
+                "import os, sys\n"
+                'if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine.down")):\n'
+                '    sys.stderr.write("error during connect: the daemon is not running\\n")\n'
+                "    sys.exit(1)\n"
+                'print("forum-stand\\tUp 2 hours\\t0.0.0.0:8080->80/tcp")\n'
+            )
+        with open(os.path.join(workspace, "SETUP.md"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(
+                '# Setup\n\n- engine: "%s" "%s"\n\n## common\n\n- docker desktop: started by hand\n'
+                % (sys.executable.replace(os.sep, "/"), script.replace(os.sep, "/"))
+            )
+        text = injected(run("start", workspace))
+        self.assertIn("Setup:    ", text)
+        self.assertIn("  - docker desktop: started by hand", text)
+        self.assertIn("Containers: 1 running, 0 stopped\n  forum-stand  Up 2 hours  0.0.0.0:8080->80/tcp", text)
+        self.assertLess(text.index("Open sessions: 2"), text.index("Setup:    "))
+        self.assertLess(text.index("Containers: 1"), text.index("Follow the protocol"))
+        with open(os.path.join(os.path.dirname(script), "engine.down"), "w"):
+            pass
+        self.assertIn("Containers: the engine is installed but not running: error during connect: the daemon is not running", injected(run("start", workspace)))
+
+    def test_no_setup_file_adds_nothing_to_the_summary(self):
+        text = injected(run("start", copy_fixtures(self)))
+        self.assertNotIn("Setup:", text)
+        self.assertNotIn("Containers:", text)
+
+    def test_a_setup_that_cannot_be_read_or_an_engine_that_cannot_be_run_still_reach_the_session(self):
+        workspace = copy_fixtures(self)
+        with open(os.path.join(workspace, "SETUP.md"), "wb") as handle:
+            handle.write(b"\xff\xfe\x00bad")
+        text = injected(run("start", workspace))
+        self.assertIn("Setup:    cannot be read: cannot read", text)
+        self.assertIn("Active tasks: 2", text)
+        with open(os.path.join(workspace, "SETUP.md"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write('# Setup\n\n- engine: "%s"\n\n## common\n\n- a folder for an engine\n' % os.path.dirname(workspace).replace(os.sep, "/"))
+        text = injected(run("start", workspace))
+        self.assertIn("Containers: the engine could not be run: ", text)
+        self.assertIn("  - a folder for an engine", text)
+        self.assertIn("Active tasks: 2", text)
+
     def test_a_broken_workspace_stays_silent_and_exits_zero(self):
         with tempfile.TemporaryDirectory() as empty:
             result = run("start", empty)

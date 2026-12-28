@@ -14,12 +14,15 @@ With ``--project`` it follows the read path of docs/architecture.md:
 4. the session registry ``sessions/INDEX.md`` gives the latest handoffs;
 5. the roles file of the project, when it has one — ``ROLES.md`` in its directory, or
    the file its card names under ``Roles`` — states what each side does in it; the
-   side whose variable is set in this session is named, with a window that bars it now.
+   side whose variable is set in this session is named, with a window that bars it now;
+6. ``SETUP.md`` of the workspace states the environment: its section for the project,
+   and the containers of the machine when a line ``engine:`` names one that answers.
 
 Without ``--project`` it returns the state of the workspace itself: the active
 tasks section of ``STATUS.md``, the Markdown files waiting in ``incoming/``
-and the open sessions of the session registry. A workspace without that folder
-has nothing waiting. The folder's ``README.md`` is its note, not material.
+and the open sessions of the session registry, then the whole setup file. A
+workspace without that folder has nothing waiting. The folder's ``README.md``
+is its note, not material.
 
 Columns, card fields and the active tasks heading are found by their labels,
 in the original wording of the workspace and in English. A cell counts as a
@@ -40,6 +43,8 @@ import argparse
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 from datetime import datetime
 
@@ -98,6 +103,20 @@ LIST_MARKER = re.compile(r"^[-*]\s+")
 
 INCOMING_LIMIT = 5
 INCOMING_NOTE = "readme.md"
+SETUP_FILE = "SETUP.md"
+SETUP_LIMIT = 40
+CONTAINER_LIMIT = 30
+ENGINE_TIMEOUT = 5  # seconds the container engine has to answer
+ENGINE_ARGUMENTS = ("ps", "-a", "--format", "{{.Names}}\t{{.Status}}\t{{.Ports}}")
+ENGINE_LINE = re.compile(r"^[-*]\s+(?:engine|движок)\s*:\s*(.+?)\s*$", re.IGNORECASE)
+ENGINE_DOWN = re.compile(r"cannot connect|error during connect|daemon|not running|the system cannot find", re.IGNORECASE)
+CONTAINER_WORDS = {
+    "missing": "no container engine on PATH",
+    "down": "the engine is installed but not running",
+    "silent": "the engine did not answer in %d seconds",
+    "not run": "the engine could not be run",
+    "error": "the engine answered with an error",
+}
 
 
 class ReaderError(Exception):
@@ -455,6 +474,138 @@ def active_tasks(text):
     return lines
 
 
+def parse_setup(text):
+    """Split the setup file into its sections: a name and the lines under it.
+
+    Text before the first heading of the second level is a section without a name.
+    """
+    sections = []
+    for line in text.splitlines():
+        heading = NOTES_HEADING.match(line)
+        if heading:
+            sections.append({"name": heading.group(1).strip(), "lines": []})
+        elif line.strip() and not line.startswith("#"):
+            if not sections:
+                sections.append({"name": "", "lines": []})
+            sections[-1]["lines"].append(line.rstrip())
+    return sections
+
+
+def setup_state(workspace, identifier=None, full=False):
+    """What the setup file of the workspace states, for the whole workspace or for one project.
+
+    Never raises: a file that cannot be read comes back with an error in the result, so that a
+    summary built from it still reaches a session. ``engine`` is the command the file names on
+    a line ``engine:``, or None when it names none.
+    """
+    result = {"path": None, "lines": [], "text": "", "total_lines": 0, "shown_lines": 0, "truncated": False, "error": None, "engine": None}
+    path = os.path.join(workspace, SETUP_FILE)
+    if not os.path.exists(path):
+        return result
+    result["path"] = display(path)
+    try:
+        sections = parse_setup(read_text(path))
+    except ReaderError as error:
+        result["error"] = str(error)
+        return result
+    for section in sections:
+        for line in section["lines"]:
+            found = ENGINE_LINE.match(line)
+            if found and not result["engine"]:
+                result["engine"] = found.group(1)
+    names = {identifier} if identifier else None
+    if identifier and "/" in identifier:
+        names.add(identifier.split("/")[0])
+    chosen = [section for section in sections if names is None or section["name"] in names]
+    lines = []
+    for section in chosen:
+        lines += ["## " + section["name"]] if section["name"] else []
+        lines += section["lines"]
+    shown = lines if full else lines[:SETUP_LIMIT]
+    result.update(lines=shown, text="\n".join(shown), total_lines=len(lines), shown_lines=len(shown), truncated=len(shown) < len(lines))
+    return result
+
+
+def engine_run(command, timeout):
+    """Run the container engine and return its exit code, its output and its error output."""
+    done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    return done.returncode, done.stdout, done.stderr
+
+
+def container_state(engine, timeout=ENGINE_TIMEOUT, run=None):
+    """The containers of the machine as the engine lists them, or the reason it does not.
+
+    ``run`` takes the command and the timeout and returns the exit code, the output and the
+    error output; it raises FileNotFoundError for a missing engine and TimeoutExpired for one
+    that does not answer. A test passes its own, so that no real engine is called.
+    """
+    state = {"engine": engine, "state": "listed", "items": [], "stopped": 0, "omitted": 0, "detail": "", "seconds": timeout}
+    try:
+        command = shlex.split(engine) + list(ENGINE_ARGUMENTS)
+    except ValueError:
+        state.update(state="error", detail="the engine line cannot be read: %s" % engine)
+        return state
+    try:
+        code, out, err = (run or engine_run)(command, timeout)
+    except FileNotFoundError:
+        state["state"] = "missing"
+        return state
+    except subprocess.TimeoutExpired:
+        state["state"] = "silent"
+        return state
+    except (OSError, ValueError) as error:  # a path that cannot be run, a command that cannot be built
+        state.update(state="not run", detail="%s: %s" % (type(error).__name__, error))
+        return state
+    if code != 0:
+        state["state"] = "down" if ENGINE_DOWN.search(err or "") else "error"
+        state["detail"] = next((line.strip() for line in (err or "").splitlines() if line.strip()), "")
+        return state
+    items = []
+    for line in out.splitlines():
+        if line.strip():
+            parts = line.split("\t")
+            items.append((parts + ["", ""])[:3] if len(parts) > 1 else [line.strip(), "", ""])
+    running = [item for item in items if item[1].strip().lower().startswith("up")]
+    state["items"] = running[:CONTAINER_LIMIT]
+    state["stopped"] = len(items) - len(running)
+    state["omitted"] = max(len(running) - CONTAINER_LIMIT, 0)
+    return state
+
+
+def setup_lines(setup):
+    """The lines that show the setup file, or none when there is nothing to show."""
+    if not setup or not setup["path"] or setup["error"] or not setup["total_lines"]:
+        return []
+    lines = ["Setup:    %s (%d lines)" % (setup["path"], setup["total_lines"])]
+    lines += ["  " + line for line in setup["lines"]]
+    if setup["truncated"]:
+        lines.append("  ... %d of %d lines shown; use --full" % (setup["shown_lines"], setup["total_lines"]))
+    return lines
+
+
+def container_lines(containers):
+    """The lines that show the containers of the machine, or why the engine did not list them."""
+    if not containers:
+        return []
+    if containers["state"] != "listed":
+        words = CONTAINER_WORDS[containers["state"]]
+        line = "Containers: " + (words % containers["seconds"] if containers["state"] == "silent" else words)
+        return [line + (": %s" % containers["detail"] if containers["detail"] else "")]
+    lines = ["Containers: %d running, %d stopped" % (len(containers["items"]) + containers["omitted"], containers["stopped"])]
+    for name, status, ports in containers["items"]:
+        lines.append("  " + "  ".join(part for part in (name, status, ports) if part))
+    if containers["omitted"]:
+        lines.append("  ... and %d more running" % containers["omitted"])
+    return lines
+
+
+def environment_lines(result):
+    """The setup and the containers of a result as lines, for the reader and for the reminder."""
+    setup = result.get("setup")
+    head = ["Setup:    cannot be read: %s" % setup["error"]] if setup and setup["error"] else setup_lines(setup)
+    return head + container_lines(result.get("containers"))
+
+
 def collect(args):
     workspace = os.path.abspath(args.workspace)
     project = resolve_project(workspace, args.project)
@@ -471,12 +622,17 @@ def collect(args):
     if roles:
         warnings.extend("roles of '%s': %s" % (project["id"], problem) for problem in roles["problems"])
 
+    setup = setup_state(workspace, project["id"], getattr(args, "full", False))
+    containers = container_state(setup["engine"]) if setup["engine"] else None
+
     lines = read_text(project["status_document"]).splitlines()
     shown = lines if args.full else lines[: max(args.lines, 0)]
     result = {
         "workspace": display(workspace),
         "project": project,
         "roles": roles,
+        "setup": setup,
+        "containers": containers,
         "status": {
             "path": project["status_document"],
             "modified": stamp(project["status_document"]),
@@ -530,6 +686,7 @@ def summarize(args):
     if not os.path.isfile(path):
         raise ReaderError(EXIT_UNREADABLE, "no workspace status at %s" % display(path))
     tasks = active_tasks(read_text(path))
+    setup = setup_state(workspace, None, getattr(args, "full", False))
     return {
         "workspace": display(workspace),
         "status": display(path),
@@ -537,6 +694,8 @@ def summarize(args):
         "active_tasks": tasks,
         "incoming": incoming(workspace),
         "open_sessions": newest_first([s for s in load_sessions(workspace) if s["open"]]),
+        "setup": setup,
+        "containers": container_state(setup["engine"]) if setup["engine"] else None,
     }
 
 
@@ -593,6 +752,10 @@ def emit(result, args):
         print()
         print("Open sessions: %d" % len(result["open_sessions"]))
         print_sessions(result["open_sessions"])
+        extra = environment_lines(result)
+        if extra:
+            print()
+            print("\n".join(extra))
         return
     project, status, sessions = result["project"], result["status"], result["sessions"]
     print("Project:  %s (%s)" % (project["id"], project["name"]))
@@ -602,6 +765,9 @@ def emit(result, args):
     print("Status:   %s (%d lines, modified %s)" % (status["path"], status["total_lines"], status["modified"]))
     if result.get("roles") and result["roles"]["path"]:
         print_roles(result["roles"])
+    extra = environment_lines(result)
+    if extra:
+        print("\n".join(extra))
     print()
     print(status["text"])
     if status["truncated"]:

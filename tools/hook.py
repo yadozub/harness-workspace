@@ -14,7 +14,8 @@ standard input instead of variables: the script then reads the session
 identifier, and the directory of the session (``cwd``), from that document.
 
 ``start`` (SessionStart) injects the state of the workspace: the active tasks,
-the incoming material and the open sessions, as the status reader resolves them. It runs on every
+the incoming material, the open sessions, the setup of the workspace and the
+containers of the machine, as the status reader resolves them. It runs on every
 start of a session, also after a resume or a compaction, and keeps the first
 start time of the session.
 
@@ -248,6 +249,9 @@ def start_text(summary):
     lines.append("Open sessions: %d" % len(summary["open_sessions"]))
     lines += ["  %s  %s  %s" % (s["date"], s["session"], s["state"]) for s in summary["open_sessions"]]
     lines.append("")
+    if summary.get("environment"):
+        lines += summary["environment"]
+        lines.append("")
     lines.append("Follow the protocol in AGENTS.md: claim a line in the session registry before editing shared files, and close it at the end.")
     return "\n".join(lines)
 
@@ -281,7 +285,9 @@ def summarize(workspace):
     """
     import status  # noqa: E402
 
-    return status.summarize(argparse.Namespace(workspace=workspace))
+    summary = status.summarize(argparse.Namespace(workspace=workspace))
+    summary["environment"] = status.environment_lines(summary)
+    return summary
 
 
 def still_open(workspace, rows):
