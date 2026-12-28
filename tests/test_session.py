@@ -61,9 +61,13 @@ RUSSIAN_STATUS = """# Текущее состояние
 """
 
 
-def call(script, *arguments, cwd=None):
+def call(script, *arguments, cwd=None, extra=None):
     command = [sys.executable, "-I", script] + list(arguments)
-    return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", cwd=cwd)
+    environment = None
+    if extra is not None:  # the variables a test names are the whole set of their kind the call sees
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("CREW_")}
+        environment.update(extra)
+    return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", cwd=cwd, env=environment)
 
 
 def text_of(path):
@@ -319,6 +323,107 @@ class Refusals(Cycle):
         self.assertIn("--workspace", result.stderr)
         self.assertEqual(text_of(self.registry), registry)
         self.assertFalse(os.path.exists(self.journal()))
+
+
+CREW_ROLES = """# Roles in this project
+
+## makes — CREW_MAKER
+
+- role: all the work
+
+## reviews — CREW_REVIEW
+
+- role: review only
+- window: %s
+"""
+
+
+def around_now():
+    """A window of the clock that holds the current local time, an hour either way."""
+    now = time.localtime()
+    edges = ["%02d:%02d" % divmod((now.tm_hour * 60 + now.tm_min + shift) % (24 * 60), 60) for shift in (-60, 60)]
+    return "%s-%s" % tuple(edges)
+
+
+class RolesOfAProject(Cycle):
+    """A project states what each side does: start names the role of this session and holds a barred side."""
+
+    def setUp(self):
+        super().setUp()
+        self.crew = os.path.join(os.path.dirname(self.space), "crew")
+        self.solo = os.path.join(os.path.dirname(self.space), "solo")
+        for name, folder in (("crew", self.crew), ("solo", self.solo)):
+            os.makedirs(folder, exist_ok=True)
+            write(os.path.join(folder, "AGENTS.md"), "# Rules\n")
+            write(os.path.join(folder, "STATUS.md"), "# %s\n\n## Active tasks\n\n- Nothing is active.\n" % name)
+            result = call(KIT, "add-project", name, "--directory", folder, "--workspace", self.space)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        write(os.path.join(self.crew, "ROLES.md"), CREW_ROLES % around_now())
+
+    def begin_as(self, variable=None, *options, also=None, name="trial", project="crew"):
+        arguments = self.path("start", "--name", name, "--goal", GOAL, "--project", project) + list(options)
+        named = {entry: "set" for entry in (variable, also) if entry}
+        return call(SESSION, *arguments, extra=named)
+
+    def test_a_session_two_sides_name_at_once_is_refused(self):
+        registry, state = text_of(self.registry), text_of(self.status)
+        for options in ((), ("--instructed",)):
+            refused = self.begin_as("CREW_REVIEW", *options, also="CREW_MAKER")
+            self.assertRefused(refused, 7, [self.journal()])
+            self.assertIn("the side of this session is not known in 'crew': CREW_MAKER and CREW_REVIEW are both set", refused.stderr)
+        self.assertEqual(text_of(self.registry), registry)
+        self.assertEqual(text_of(self.status), state)
+
+    def test_a_window_line_that_cannot_be_read_holds_the_row(self):
+        write(os.path.join(self.crew, "ROLES.md"), CREW_ROLES % "09:00-18:99")
+        registry, state = text_of(self.registry), text_of(self.status)
+        refused = self.begin_as("CREW_MAKER")
+        self.assertRefused(refused, 7, [self.journal()])
+        self.assertIn("the roles of 'crew' have a line that cannot be read: line 10 is not a window", refused.stderr)
+        self.assertEqual(text_of(self.registry), registry)
+        self.assertEqual(text_of(self.status), state)
+        opened = self.begin_as("CREW_MAKER", "--instructed")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertIn("Role:    the roles of 'crew' have a line that cannot be read", opened.stdout)
+        self.assertIn("Role:    your role in 'crew': makes — all the work", opened.stdout)
+
+    def test_the_role_of_the_side_is_named_at_the_start(self):
+        result = self.begin_as("CREW_MAKER")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Role:    your role in 'crew': makes — all the work", result.stdout)
+        self.assertNotIn("barred", result.stdout)
+        self.assertTrue(os.path.exists(self.journal()))
+
+    def test_a_barred_side_leaves_nothing_behind_until_the_work_is_asked_for_directly(self):
+        registry, state = text_of(self.registry), text_of(self.status)
+        refused = self.begin_as("CREW_REVIEW")
+        self.assertRefused(refused, 7, [self.journal()])
+        self.assertIn("this side is barred in 'crew' until", refused.stderr)
+        self.assertIn("repeat with --instructed", refused.stderr)
+        self.assertEqual(text_of(self.registry), registry)
+        self.assertEqual(text_of(self.status), state)
+        opened = self.begin_as("CREW_REVIEW", "--instructed")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertIn("Role:    your role in 'crew': reviews — review only; barred now until", opened.stdout)
+        self.assertIn("opened by a direct instruction", opened.stdout)
+        self.assertTrue(os.path.exists(self.journal()))
+
+    def test_a_side_the_roles_do_not_name_and_a_project_without_roles(self):
+        result = self.begin_as()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Role:    no side of the roles of 'crew' names this session", result.stdout)
+        alone = self.begin_as("CREW_REVIEW", name="alone", project="solo")
+        self.assertEqual(alone.returncode, 0, alone.stderr)
+        self.assertNotIn("Role:", alone.stdout)
+
+    def test_an_unreadable_roles_file_stops_the_start_before_anything_is_written(self):
+        with open(os.path.join(self.crew, "ROLES.md"), "wb") as handle:
+            handle.write(b"\xff\xfe\x00Roles")
+        registry = text_of(self.registry)
+        result = self.begin_as("CREW_MAKER")
+        self.assertRefused(result, 6, [self.journal()])
+        self.assertIn("cannot read", result.stderr)
+        self.assertEqual(text_of(self.registry), registry)
 
 
 class Skills(unittest.TestCase):

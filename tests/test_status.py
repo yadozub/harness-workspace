@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "fixtures")
@@ -292,6 +293,143 @@ class OriginalWording(unittest.TestCase):
         self.assertIn("Текущая карточка: заменить лампу.", result.stdout)
         self.assertIn("2 registry rows match 'mayak/lamp', 1 open", result.stdout)
         self.assertIn("lamp-change  в работе", result.stdout)
+
+
+ROLES = """# Roles in this project
+
+## makes — ATLAS_MAKER
+
+- role: all the work
+
+## reviews — ATLAS_REVIEW
+
+- role: review only
+- window: 09:00-18:00
+
+## common
+
+Address each other as comrades.
+"""
+
+
+def put(path, text):
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+class Roles(unittest.TestCase):
+    """A project states in ROLES.md what each side does; the reader names the side of this session."""
+
+    def setUp(self):
+        self.folder = copy_fixtures(self)
+        self.space = os.path.join(self.folder, "workspace")
+        self.roles = os.path.join(self.folder, "projects", "atlas", "ROLES.md")
+
+    def read(self, project, *options, **variables):
+        command = [sys.executable, "-I", READER, "--workspace", self.space, "--project", project] + list(options)
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("ATLAS_")}
+        environment.update(variables)
+        return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=environment)
+
+    def test_sides_notes_and_the_side_of_this_session(self):
+        put(self.roles, ROLES)
+        result = self.read("atlas", ATLAS_MAKER="set")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("atlas/ROLES.md", result.stdout)
+        self.assertIn("  makes (ATLAS_MAKER): all the work", result.stdout)
+        self.assertIn("  reviews (ATLAS_REVIEW): review only; barred 09:00-18:00 unless instructed directly", result.stdout)
+        self.assertIn("  - Address each other as comrades.", result.stdout)
+        self.assertIn("Your side: makes — all the work", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_a_session_that_no_side_names_is_told_so(self):
+        put(self.roles, ROLES)
+        result = self.read("atlas")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Your side: none of the listed variables is set in this session", result.stdout)
+
+    def test_the_card_may_name_another_roles_file(self):
+        put(os.path.join(self.folder, "projects", "atlas", "CREW"), "## makes — ATLAS_MAKER\n\n- role: all the work\n")
+        put(self.roles, ROLES)
+        card = os.path.join(self.space, "projects", "atlas.md")
+        put(card, text_of(card).replace("- Local status document: `STATUS.md`", "- Local status document: `STATUS.md`\n- Roles: CREW"))
+        result = self.read("atlas", ATLAS_REVIEW="set")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Roles:    %s/projects/atlas/CREW\n" % self.folder.replace(os.sep, "/"), result.stdout, "a file without an extension in its name is taken as named")
+        self.assertNotIn("CREW.md", result.stdout)
+        self.assertNotIn("ROLES.md", result.stdout)
+        self.assertIn("Your side: none of the listed variables is set in this session", result.stdout)
+
+    def test_two_sides_named_at_once_leave_the_side_of_the_session_unknown(self):
+        put(self.roles, ROLES)
+        result = self.read("atlas", ATLAS_MAKER="set", ATLAS_REVIEW="set")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Your side: not known, more than one listed variable is set: ATLAS_MAKER, ATLAS_REVIEW", result.stdout)
+        self.assertNotIn("Your side: makes", result.stdout)
+        self.assertNotIn("barred now", result.stdout)
+        data = json.loads(self.read("atlas", "--json", ATLAS_MAKER="set", ATLAS_REVIEW="set").stdout)
+        self.assertEqual(data["roles"]["ambiguous"], ["ATLAS_MAKER", "ATLAS_REVIEW"])
+        self.assertIsNone(data["roles"]["side"])
+
+    def test_a_window_line_that_is_not_a_window_is_reported_and_never_dropped(self):
+        put(self.roles, ROLES.replace("- window: 09:00-18:00", "- window: 09:00-18:99"))
+        result = self.read("atlas", ATLAS_REVIEW="set")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("  ! line 10 is not a window of the form HH:MM-HH:MM: - window: 09:00-18:99", result.stdout)
+        self.assertTrue(result.stderr.startswith("warning: roles of 'atlas': line 10 is not a window"), result.stderr)
+        self.assertNotIn("barred 09:00-18:99", result.stdout)
+        parsed = status.parse_roles("## crew — CREW_ONE\n\n- window: 09:00-24:00\n- window: 09:00-18:00 x\n- window: 9:00\n")
+        self.assertEqual(parsed["sides"][0]["window"], None)
+        self.assertEqual(len(parsed["problems"]), 3)
+
+    def test_a_project_without_roles_says_nothing_about_them(self):
+        result = self.read("borealis")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Roles:", result.stdout)
+        self.assertNotIn("Your side:", result.stdout)
+        data = json.loads(self.read("borealis", "--json").stdout)
+        self.assertIsNone(data["roles"]["path"])
+        self.assertEqual(data["roles"]["sides"], [])
+
+    def test_json_holds_the_roles(self):
+        put(self.roles, ROLES)
+        data = json.loads(self.read("atlas", "--json", ATLAS_REVIEW="set").stdout)
+        roles = data["roles"]
+        self.assertTrue(roles["path"].endswith("atlas/ROLES.md"))
+        self.assertEqual([(s["label"], s["variable"], s["role"]) for s in roles["sides"]], [
+            ("makes", "ATLAS_MAKER", "all the work"), ("reviews", "ATLAS_REVIEW", "review only")])
+        self.assertEqual(roles["sides"][0]["window"], None)
+        self.assertEqual(roles["sides"][1]["window"], [9, 0, 18, 0])
+        self.assertEqual(roles["notes"], ["Address each other as comrades."])
+        self.assertEqual(roles["side"]["label"], "reviews")
+
+    def test_window_inside_outside_across_midnight_and_whole_day(self):
+        day = {"window": (9, 0, 18, 0)}
+        night = {"window": (22, 0, 6, 0)}
+        whole = {"window": (0, 0, 0, 0)}
+        at = lambda hour, minute=0: datetime(2026, 1, 5, hour, minute)  # noqa: E731
+        self.assertEqual(status.barred(day, at(12)), "18:00")
+        self.assertEqual(status.barred(day, at(9)), "18:00")
+        self.assertIsNone(status.barred(day, at(18)))
+        self.assertIsNone(status.barred(day, at(20)))
+        self.assertEqual(status.barred(night, at(23)), "06:00")
+        self.assertEqual(status.barred(night, at(3, 30)), "06:00")
+        self.assertIsNone(status.barred(night, at(12)))
+        self.assertEqual(status.barred(whole, at(12)), "00:00")
+        self.assertIsNone(status.barred({"window": None}, at(12)))
+
+    def test_the_lines_may_use_the_russian_words(self):
+        parsed = status.parse_roles("## делает — CREW_ONE\n\n- роль: вся работа\n- окно: 00:01-00:02\n\n## общее\n\n- камрады\n")
+        self.assertEqual(parsed["sides"], [{"label": "делает", "variable": "CREW_ONE", "role": "вся работа", "window": (0, 1, 0, 2)}])
+        self.assertEqual(parsed["notes"], ["камрады"])
+
+    def test_an_unreadable_roles_file_is_a_warning_not_an_error(self):
+        with open(self.roles, "wb") as handle:
+            handle.write(b"\xff\xfe\x00Roles")
+        result = self.read("atlas", ATLAS_MAKER="set")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("atlas/STATUS.md", result.stdout)
+        self.assertTrue(result.stderr.startswith("warning: cannot read"), result.stderr)
 
 
 class Fixtures(unittest.TestCase):

@@ -143,6 +143,13 @@ class Init(unittest.TestCase):
         self.assertIn("without removing them", rules)
         self.assertIn("Leave them running only when this was requested in advance", rules)
 
+    def test_the_rules_tell_a_session_to_read_the_roles_of_a_project(self):
+        space = made_workspace(self)
+        rules = text_of(os.path.join(space, "AGENTS.md"))
+        self.assertIn("ROLES.md", rules)
+        self.assertIn("names the role of your side", rules)
+        self.assertIn("direct instruction", rules)
+
     def test_the_skill_names_the_reader_and_the_workspace(self):
         space = made_workspace(self)
         skill = text_of(os.path.join(space, *SKILL.split("/")))

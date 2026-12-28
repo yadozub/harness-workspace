@@ -52,12 +52,17 @@ Missing capabilities are reported explicitly. A filesystem adapter provides the 
 
 `tools/session.py` opens and closes a session through the files of the protocol. `start` makes a journal from the template of the workspace, claims a row of the session registry and names the task in the status file; `close` completes that row, sets the state of the journal and moves the task to the last result. The judgement stays with the session: it writes the journal and decides when the work is done. The tool reads the column names of the registry, so a workspace in either language the reader knows is served.
 
+### Roles of a project
+
+A project may state what each side does in it, in `ROLES.md` of its directory or in the file its card names under `Roles`. A heading names a side by a variable its harness sets in a session; `role` says what the side does and `window` a span of the clock inside which it is barred unless a person instructs it directly. The reader prints the sides and names the side whose variable alone is set in the session — or tells that the side is not known when more than one is; the session tool reads the same file before it claims a row and holds a barred side, a side that is not known and a line that cannot be read. The file belongs to the project: it changes while the project runs, and every call reads it again. Nothing is known about a harness beyond the variables the file names.
+
 ## Read path
 
 1. Resolve the project through the registry.
 2. Read the project's current local instructions and status.
 3. Read relevant session handoffs and linked knowledge.
-4. Execute work in the harness and project.
+4. Read what each side does in the project, when it states it, and the side of this session.
+5. Execute work in the harness and project.
 
 ## Write path
 

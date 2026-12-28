@@ -18,6 +18,15 @@ and the next step, the state line of its journal follows, and the line of
 section of the last result. Only the three files of the protocol change, and
 in them only what belongs to this session.
 
+A project may state what each side does in a roles file, which ``status.py``
+resolves under ``Roles``. ``start`` reads the roles of every project it
+names: while the side whose variable is set in this session is inside its
+window, the row is refused with code 7 until ``--instructed`` says that the
+work was asked for directly. The role of the side is named in the output, so
+that the session follows it. A line of the file that cannot be read holds the
+row the same way, and a session in which more than one listed variable is set
+is refused: its side is not known.
+
 Without ``--workspace`` the nearest workspace at or above the current
 directory is taken. The registry decides the language of what is written: one
 whose columns are named in Russian gets Russian words, any other one English.
@@ -29,6 +38,8 @@ Exit codes:
        an open row already, or more than one open row carries it
     5  no open row of this session
     6  a file cannot be read or written
+    7  the side of this session is barred in a project it names, and the
+       work was not asked for directly (``--instructed``)
 """
 
 import argparse
@@ -46,6 +57,7 @@ EXIT_NOT_WORKSPACE = 3
 EXIT_BAD_INPUT = 4
 EXIT_NO_ROW = 5
 EXIT_IO = 6
+EXIT_BARRED = 7
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 TAG = re.compile(r"^[a-z0-9][a-z0-9/-]*$")
@@ -147,6 +159,42 @@ def words_of(registry_text):
 
 def is_open(session):
     return session["state"].casefold() in status.OPEN_STATES
+
+
+def role_notes(folder, tags, instructed):
+    """Name the role of this session in every project that has roles; refuse while its side is barred.
+
+    A project that is not registered says nothing. The roles of a project that has them
+    are read before anything is written, so that a barred side leaves no row behind.
+    """
+    notes = []
+    for tag in tags:
+        try:
+            roles = status.role_state(status.resolve_project(folder, tag), os.environ)
+        except status.ReaderError as error:
+            if error.code == status.EXIT_UNREADABLE:
+                raise SessionError(EXIT_IO, str(error))
+            continue
+        if not roles["path"]:
+            continue
+        if roles["problems"]:
+            trouble = "the roles of '%s' have a line that cannot be read: %s" % (tag, "; ".join(roles["problems"]))
+            if not instructed:
+                raise SessionError(EXIT_BARRED, trouble + "; put the line right, or repeat with --instructed when the work was asked for directly")
+            notes.append(trouble)
+        if roles["ambiguous"]:
+            raise SessionError(EXIT_BARRED, "the side of this session is not known in '%s': %s are both set; name one side per variable" % (tag, " and ".join(roles["ambiguous"])))
+        side = roles["side"]
+        if not side:
+            notes.append("no side of the roles of '%s' names this session" % tag)
+            continue
+        line = "your role in '%s': %s — %s" % (tag, side["label"], side["role"] or "no role named")
+        if roles["barred"]:
+            if not instructed:
+                raise SessionError(EXIT_BARRED, "this side is barred in '%s' until %s unless the work is asked for directly; repeat with --instructed when it was" % (tag, roles["barred"]))
+            line += "; barred now until %s, opened by a direct instruction" % roles["barred"]
+        notes.append(line)
+    return notes
 
 
 def fill_journal(template, values):
@@ -284,6 +332,7 @@ def start(args):
     for tag in tags:
         if not TAG.match(tag):
             raise SessionError(EXIT_BAD_INPUT, "project '%s' is not valid: an id in lowercase letters, digits and hyphens, a component after a slash" % tag)
+    roles = role_notes(folder, tags, getattr(args, "instructed", False))
 
     registry_text = read_text(registry)
     try:
@@ -323,7 +372,7 @@ def start(args):
         except OSError:
             pass
         raise
-    return {"workspace": folder, "name": name, "journal": journal, "registry": registry, "status": state_path}
+    return {"workspace": folder, "name": name, "journal": journal, "registry": registry, "status": state_path, "roles": roles}
 
 
 def close(args):
@@ -391,6 +440,7 @@ def main(argv=None):
     begin.add_argument("--project", default="", help="project ids from projects/INDEX.md, separated by commas; a component after a slash")
     begin.add_argument("--area", default="", help="directories and files of the work, in one line")
     begin.add_argument("--next", default="", help="the next step, in one line")
+    begin.add_argument("--instructed", action="store_true", help="the work was asked for directly, so a window that bars the side of a project does not hold the row")
     end = commands.add_parser("close", help="close the row of a session")
     end.add_argument("--name", required=True, help="the name given at the start")
     end.add_argument("--result", required=True, help="what was changed or established, in one line")
@@ -408,6 +458,8 @@ def main(argv=None):
             print("Journal: %s" % display(made["journal"]))
             print("Row:     open in sessions/INDEX.md")
             print("Status:  added to the active tasks of STATUS.md")
+            for note in made["roles"]:
+                print("Role:    %s" % note)
             print("Next: write the journal as the work goes; AGENTS.md of the workspace holds its rules.")
         else:
             done = close(args)

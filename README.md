@@ -62,13 +62,36 @@ Both observed harnesses discover a skill in `.agents/skills/` of a workspace, so
 A third script does the bookkeeping of the protocol with one command at each end of a task:
 
 ```sh
-python -I tools/session.py [--workspace <dir>] start --name <name> --goal "<text>" [--project <id>[,<id>...]] [--area "<text>"] [--next "<text>"]
+python -I tools/session.py [--workspace <dir>] start --name <name> --goal "<text>" [--project <id>[,<id>...]] [--area "<text>"] [--next "<text>"] [--instructed]
 python -I tools/session.py [--workspace <dir>] close --name <name> --result "<text>" --next "<text>"
 ```
 
 `start` makes a journal from the journal template of the workspace with its header lines filled in, appends a row in the open state to `sessions/INDEX.md` and puts the task into the active tasks of `STATUS.md`. The session writes the body of the journal itself. `close` sets that row to the completed state with the result and the next step, sets the state line of the journal and moves the line of `STATUS.md` that points at the journal from the active tasks to the last result. Nothing else in the three files changes. A name with an open row is refused; a name whose journal exists already gets a number. Without `--workspace` the nearest workspace at or above the current directory is taken, and the column names of the registry decide in which of the two languages the reader knows the words are written.
 
 The skill of the session is installed the same way as the one of the reader: `init` puts `skills/workspace-session/` into a new workspace; by hand, copy the folder to `<workspace>/.agents/skills/workspace-session/` and fill in the two lines under "Places". A session claims its row before the first change to a shared file and closes it when the result is in the journal.
+
+## Roles of the sides in a project
+
+A project can state what each harness does in it. The file is `ROLES.md` in the directory of the project, or the one its card names on a line `- Roles: <path>`:
+
+```markdown
+# Roles in this project
+
+## makes — SOME_SESSION_VARIABLE
+
+- role: all the work
+
+## reviews — OTHER_SESSION_VARIABLE
+
+- role: review only
+- window: 09:00-18:00
+
+## common
+
+Address the person informally; the agents are comrades.
+```
+
+A heading `## <label> — <VARIABLE>` names a side by a variable its harness sets in a session. `role` says what the side does; `window` is a span of the local clock inside which the side is barred unless a person instructs it directly — a span may cross midnight, and one that ends where it starts is the whole day. Any other heading starts a section whose lines are notes. The reader prints the sides, the notes and `Your side`: the one whose variable alone is set in the calling session, with `barred now until <time>` while the clock is inside its window; when more than one listed variable is set, the side is not known and the variables are named. A window line that is not `HH:MM-HH:MM` is reported and never dropped. `session.py start --project <id>` names that role in its output and refuses with exit code 7 while the side is barred or not known, or while such a line is in the file — the first and the last unless `--instructed` says that the work was asked for directly. The setting may change while a project runs: every call reads the file again.
 
 ## Protocol reminder
 

@@ -11,7 +11,10 @@ With ``--project`` it follows the read path of docs/architecture.md:
 1. the project registry ``projects/INDEX.md`` gives the card of the project;
 2. the card designates the local status document;
 3. that document is read from the project's own directory;
-4. the session registry ``sessions/INDEX.md`` gives the latest handoffs.
+4. the session registry ``sessions/INDEX.md`` gives the latest handoffs;
+5. the roles file of the project, when it has one — ``ROLES.md`` in its directory, or
+   the file its card names under ``Roles`` — states what each side does in it; the
+   side whose variable is set in this session is named, with a window that bars it now.
 
 Without ``--project`` it returns the state of the workspace itself: the active
 tasks section of ``STATUS.md``, the Markdown files waiting in ``incoming/``
@@ -54,6 +57,8 @@ REG_STATUS = ("локальный статус", "local status")
 
 CARD_DIR = ("локальный каталог", "local directory")
 CARD_STATUS = ("локальный статусный документ", "local status document")
+CARD_ROLES = ("роли", "roles")
+ROLES_FILE = "ROLES.md"
 
 SES_DATE = ("дата", "date")
 SES_NAME = ("сессия", "session")
@@ -82,6 +87,14 @@ LINK = re.compile(r"\]\(([^)]+)\)")
 SPAN = re.compile(r"^`([^`]+)`$")
 EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,5}$")
 SEPARATOR = re.compile(r":?-{3,}:?")
+
+# the roles file of a project: a heading names a side by a variable, lines under it say its role and window
+SIDE = re.compile(r"^##\s+(.+?)\s+[—–-]\s+([A-Z][A-Z0-9_]+)\s*$")
+NOTES_HEADING = re.compile(r"^##\s+(.+?)\s*$")
+ROLE_LINE = re.compile(r"^[-*]\s+(?:role|роль)\s*:\s*(.*)$", re.IGNORECASE)
+WINDOW_LINE = re.compile(r"^[-*]\s+(?:window|окно)\s*:\s*(\d{1,2}):(\d{2})\s*[-–—]\s*(\d{1,2}):(\d{2})\s*$", re.IGNORECASE)
+WINDOW_KEY = re.compile(r"^[-*]\s+(?:window|окно)\s*:", re.IGNORECASE)
+LIST_MARKER = re.compile(r"^[-*]\s+")
 
 INCOMING_LIMIT = 5
 INCOMING_NOTE = "readme.md"
@@ -228,6 +241,75 @@ def declares_group(text):
     return any(COMPONENTS_HEADING.match(line) for line in text.splitlines())
 
 
+def parse_roles(text):
+    """Return the sides, the notes and the problems of a roles file.
+
+    A heading ``## <label> — <VARIABLE>`` names a side. Under it, ``role`` says what the
+    side does and ``window`` a span of the local clock, ``HH:MM-HH:MM``, inside which the
+    side is barred; a span may cross midnight, and one that ends where it starts is the
+    whole day. Any other heading starts a section whose lines are notes. A window line
+    that is not such a span is a problem, named with its line: it is never dropped.
+    """
+    sides, notes, problems, side = [], [], [], None
+    for number, line in enumerate(text.splitlines(), start=1):
+        match = SIDE.match(line)
+        if match:
+            side = {"label": match.group(1).strip(), "variable": match.group(2), "role": "", "window": None}
+            sides.append(side)
+            continue
+        if line.startswith("#"):
+            side = None
+            continue
+        content = line.strip()
+        if not content:
+            continue
+        if side is not None:
+            role = ROLE_LINE.match(content)
+            if role:
+                side["role"] = role.group(1).strip()
+                continue
+            if WINDOW_KEY.match(content):
+                window = WINDOW_LINE.match(content)
+                if window and all(int(part) < limit for part, limit in zip(window.groups(), (24, 60, 24, 60))):
+                    side["window"] = tuple(int(part) for part in window.groups())
+                else:
+                    problems.append("line %d is not a window of the form HH:MM-HH:MM: %s" % (number, content))
+                continue
+        notes.append(LIST_MARKER.sub("", content))
+    return {"sides": sides, "notes": notes, "problems": problems}
+
+
+def barred(side, now):
+    """Return the end of the window of a side when the given time lies inside it, else None."""
+    window = side.get("window")
+    if not window:
+        return None
+    start, end = window[0] * 60 + window[1], window[2] * 60 + window[3]
+    clock = now.hour * 60 + now.minute
+    inside = clock >= start or clock < end if start > end else start <= clock < end
+    return "%02d:%02d" % (window[2], window[3]) if inside or start == end else None
+
+
+def role_state(project, environ, now=None):
+    """What the roles file of a project says, and which of its sides this session is.
+
+    A side is known when exactly one of the listed variables is set; when more than one
+    is, the side is not known and the variables are named.
+    """
+    state = {"path": project.get("roles"), "sides": [], "notes": [], "problems": [], "side": None, "barred": None, "ambiguous": []}
+    if not state["path"]:
+        return state
+    parsed = parse_roles(read_text(state["path"]))
+    state["sides"], state["notes"], state["problems"] = parsed["sides"], parsed["notes"], parsed["problems"]
+    named = [side for side in parsed["sides"] if environ.get(side["variable"])]
+    if len(named) == 1:
+        state["side"] = named[0]
+        state["barred"] = barred(named[0], now or datetime.now())
+    elif named:
+        state["ambiguous"] = [side["variable"] for side in named]
+    return state
+
+
 def load_card(workspace, row):
     if not row["card"]:
         raise ReaderError(EXIT_CAPABILITY, "project '%s' has no card in the registry" % row["id"])
@@ -270,6 +352,9 @@ def resolve_project(workspace, identifier):
         raise ReaderError(EXIT_CAPABILITY, "project '%s' designates no local status document" % identifier)
 
     entry = row["entry_point"]
+    roles = field(fields, CARD_ROLES)
+    if not roles and os.path.isfile(os.path.join(directory, ROLES_FILE)):
+        roles = ROLES_FILE
     return {
         "id": identifier,
         "name": name,
@@ -278,6 +363,7 @@ def resolve_project(workspace, identifier):
         "entry_point": display(resolve(entry, directory)) if entry else None,
         "status_document": display(resolve(status, directory)),
         "components": list(components),
+        "roles": display(resolve(roles, directory)) if roles else None,
     }
 
 
@@ -377,11 +463,20 @@ def collect(args):
         if project[key] and not os.path.exists(project[key]):
             warnings.append("%s of '%s' does not exist: %s" % (label, project["id"], project[key]))
 
+    roles = None
+    try:
+        roles = role_state(project, os.environ)
+    except ReaderError as error:
+        warnings.append(str(error))
+    if roles:
+        warnings.extend("roles of '%s': %s" % (project["id"], problem) for problem in roles["problems"])
+
     lines = read_text(project["status_document"]).splitlines()
     shown = lines if args.full else lines[: max(args.lines, 0)]
     result = {
         "workspace": display(workspace),
         "project": project,
+        "roles": roles,
         "status": {
             "path": project["status_document"],
             "modified": stamp(project["status_document"]),
@@ -454,6 +549,30 @@ def print_sessions(sessions):
         print("    Journal: %s" % (session["journal"] or "not linked"))
 
 
+def print_roles(roles):
+    print("Roles:    %s" % roles["path"])
+    for side in roles["sides"]:
+        line = "  %s (%s): %s" % (side["label"], side["variable"], side["role"] or "no role named")
+        if side["window"]:
+            line += "; barred %02d:%02d-%02d:%02d unless instructed directly" % side["window"]
+        print(line)
+    for note in roles["notes"]:
+        print("  - %s" % note)
+    for problem in roles["problems"]:
+        print("  ! %s" % problem)
+    side = roles["side"]
+    if roles["ambiguous"]:
+        print("Your side: not known, more than one listed variable is set: %s" % ", ".join(roles["ambiguous"]))
+        return
+    if not side:
+        print("Your side: none of the listed variables is set in this session")
+        return
+    line = "Your side: %s — %s" % (side["label"], side["role"] or "no role named")
+    if roles["barred"]:
+        line += "; barred now until %s unless instructed directly" % roles["barred"]
+    print(line)
+
+
 def emit(result, args):
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -481,6 +600,8 @@ def emit(result, args):
     print("Directory: %s" % project["local_directory"])
     print("Entry:    %s" % (project["entry_point"] or "not designated"))
     print("Status:   %s (%d lines, modified %s)" % (status["path"], status["total_lines"], status["modified"]))
+    if result.get("roles") and result["roles"]["path"]:
+        print_roles(result["roles"])
     print()
     print(status["text"])
     if status["truncated"]:

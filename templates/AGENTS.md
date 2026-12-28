@@ -5,7 +5,7 @@ These rules hold for every agent session that works in this folder. The current 
 ## At the start of a session
 
 1. Read `STATUS.md`, `knowledge/INDEX.md` and the material that relates to the task.
-2. When the task belongs to a registered project, find it in `projects/INDEX.md`, read its card, the local rules it names and the status document it designates. Take the detailed current state from that local source.
+2. When the task belongs to a registered project, find it in `projects/INDEX.md`, read its card, the local rules it names and the status document it designates. Take the detailed current state from that local source. If the project has a roles file — `ROLES.md` in its directory, or the file its card names under `Roles` — read it before working: the status reader names the role of your side, and a window that bars it is opened only by a direct instruction.
 3. For a task that changes files or leads to a new decision, create a journal `sessions/YYYY-MM-DD-<short-topic>.md` from `sessions/TEMPLATE.md`. When the name is taken, add a number.
 4. State the goal, the project ID and the area of work in the journal. Add your line to `sessions/INDEX.md`, and to `STATUS.md` the active task and a link to the journal.
 
