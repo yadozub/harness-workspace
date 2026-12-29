@@ -46,9 +46,9 @@ python -I tools/workspace.py add-project <id> --directory <dir> [--workspace <di
 python -I tools/workspace.py add-project <group>/<component> --directory <dir> [--workspace <dir>]
 ```
 
-`init` writes the rules of the protocol (`AGENTS.md`, from `templates/`), `STATUS.md`, the registries, the templates and the `decisions/` folder, and installs two skills in `<dir>/.agents/skills/`, `status-reader` and `workspace-session`, each with its two places filled in. A file that exists is kept, so the command can be run again. With `--like <workspace>` the rules, the two templates and the decisions come from a workspace that exists, and the new workspace starts under a known protocol; `STATUS.md` and the registries are new either way.
+`init` writes the rules of the protocol (`AGENTS.md`, from `templates/`), `STATUS.md`, the registries, the templates and the `decisions/` folder, and installs two skills in `<dir>/.agents/skills/`, `status-reader` and `workspace-session`, each with its two places filled in. A file that exists is kept, so the command can be run again — except the lines of the two skills that hold a place: a later run writes them again, so a workspace or a repository which moved is named by its new paths, and every other line of a skill stays as it is. With `--like <workspace>` the rules, the two templates and the decisions come from a workspace that exists, and the new workspace starts under a known protocol; `STATUS.md` and the registries are new either way.
 
-`add-project` registers the folder of a project: it writes the card of the project from the card template of the workspace and appends one row to `projects/INDEX.md`. The entry point is the `AGENTS.md` of the project when it exists. The status document is `STATUS.md`, else `NEXT_STEP.md`; with `--init-status` a stub is written when the project has none. Nothing else in the project is changed, and the reader resolves the project from then on.
+`add-project` registers the folder of a project: it writes the card of the project from the card template of the workspace and appends one row to `projects/INDEX.md`. A project inside the workspace is registered by a path relative to it and one outside by its absolute path, so the workspace can be moved together with its projects. The entry point is the `AGENTS.md` of the project when it exists. The status document is `STATUS.md`, else `NEXT_STEP.md`; with `--init-status` a stub is written when the project has none. Nothing else in the project is changed, and the reader resolves the project from then on.
 
 A folder of independent parts is registered with `--group` as a project group, which has no status document of its own. Each part is then registered as `<group>/<component>`, and one line is added to the card of the group: the component and its status document, which is its `STATUS.md`, else its `NEXT_STEP.md`, else its `AGENTS.md`. The reader resolves a part by that name, and asked for the group alone it names the parts.
 
@@ -60,7 +60,7 @@ One script, the standard library only, resolves the current state of a project f
 python -I tools/status.py --workspace <workspace> --project <id> [--json]
 ```
 
-It prints the references of the project card, the designated local status document and the latest session handoffs of that project, open sessions first. A missing file and a missing capability end with an explicit error and a non-zero exit code. `fixtures/README.md` describes the synthetic workspace the reader is tested against:
+It prints the references of the project card, the designated local status document and the latest session handoffs of that project, open sessions first. A missing file and a missing capability end with an explicit error and a non-zero exit code. A relative path of the registry or of a card is read with either separator. A path that is absolute only on another system — a drive letter where no drive names the roots, a root without a drive where one does — is named as such and not read: with exit code 5 by the reader and by the brief, and with exit code 6 by `start` of the session tool, which leaves no row behind. `fixtures/README.md` describes the synthetic workspace the reader is tested against:
 
 ```sh
 python -I tools/status.py --workspace fixtures/workspace --project atlas
@@ -69,7 +69,7 @@ python -I -m unittest discover -s tests
 
 ## The reader as a skill
 
-The three observed harnesses discover a skill in `.agents/skills/` of a workspace, so one file lets a session call the reader by name instead of being told the path of the script. `init` installs `skills/status-reader/` in a new workspace and fills in the two lines under "Places": the absolute path of `tools/status.py` and the workspace folder. By hand, copy the folder to `<workspace>/.agents/skills/status-reader/` and fill in the same two lines. A session then asks for `status-reader` with an optional project ID.
+The three observed harnesses discover a skill in `.agents/skills/` of a workspace, so one file lets a session call the reader by name instead of being told the path of the script. `init` installs `skills/status-reader/` in a new workspace and fills in the two lines under "Places": the absolute path of `tools/status.py` and the workspace folder. By hand, copy the folder to `<workspace>/.agents/skills/status-reader/` and fill in the same two lines. A session then asks for `status-reader` with an optional project ID. After the workspace or the repository moves, run `init` again: it writes these lines again and leaves the rest.
 
 ## Open and close a session
 
@@ -138,7 +138,7 @@ command = "<interpreter> -I <repository>/tools/hook.py start --session -"
 timeout = 20
 ```
 
-The other two rules are the same with `UserPromptSubmit` and `prompt`, and with `Stop` and `stop`. That harness drops the text a hook prints at `Stop` and acts only on a block, which the reminder never emits; that is why the reminder is delivered at the next prompt and not at stop.
+The other two rules are the same with `UserPromptSubmit` and `prompt`, and with `Stop` and `stop`. That harness drops the text a hook prints at `Stop` and acts only on a block, which the reminder never emits; that is why the reminder is delivered at the next prompt and not at stop. A rule names the script by its absolute path, which lies outside the workspace: after the repository moves, the rules need the new path.
 
 At start it injects the active tasks and the open sessions. At the end of a turn it notes which open rows had their journal change while the turn ran, and prints nothing. At the next prompt it reminds, once, to close such a row, and names the rows. Each run appends a line to `<workspace>/hooks/log.jsonl`. The rule names no workspace: without `--workspace` the script serves the nearest workspace, the directory of the session or the closest one above it that holds `STATUS.md`, `sessions/INDEX.md` and `projects/INDEX.md`, so one rule per event serves every workspace. With `--workspace` it acts only in a session whose directory is that workspace or lies inside it. In any other session the script ends at once and writes nothing. Whether a harness runs a hook declared in a workspace depends on the harness; see `docs/capability-matrix.md`.
 

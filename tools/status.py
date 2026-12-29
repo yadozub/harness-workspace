@@ -28,14 +28,17 @@ Columns, card fields and the active tasks heading are found by their labels,
 in the original wording of the workspace and in English. A cell counts as a
 path when it ends in a file extension. A relative path is resolved against the
 project directory, and a relative project directory against the workspace
-directory.
+directory, with either separator. A path that is absolute only on another
+system — a drive letter where none name the roots, a root without a drive
+where they do — is named and not read.
 
 Exit codes:
     0  resolved
     3  the workspace or its project registry is missing or unreadable
     4  the project id is unknown
     5  a capability is missing: no card, no designated status document,
-       a project group asked without a component, no session registry
+       a project group asked without a component, no session registry,
+       a path of another system
     6  a designated file cannot be read
 """
 
@@ -91,6 +94,7 @@ NOTHING_ACTIVE = re.compile(r"^[-*]\s*(?:nothing is active|no active tasks|ни�
 LINK = re.compile(r"\]\(([^)]+)\)")
 SPAN = re.compile(r"^`([^`]+)`$")
 EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,5}$")
+DRIVE = re.compile(r"^[A-Za-z]:[\\/]")  # a path that starts absolute on a system with drive letters
 SEPARATOR = re.compile(r":?-{3,}:?")
 
 # the roles file of a project: a heading names a side by a variable, lines under it say its role and window
@@ -135,8 +139,23 @@ def display(path):
     return os.path.normpath(path).replace(os.sep, "/")
 
 
+class PathOfAnotherSystem(ReaderError):
+    """A path that is absolute only on another system."""
+
+
+def elsewhere(path):
+    """Whether a path is absolute on another system and not on this one: a drive letter, a root or a
+    server share where none of them name the roots here."""
+    if os.path.sep == "\\":
+        return path.startswith("/") and not path.startswith("//")  # a root with neither a drive nor a server
+    return bool(DRIVE.match(path)) or path.startswith("\\")  # a drive letter, a root or a server without a root here
+
+
 def resolve(path, base):
-    return path if os.path.isabs(path) else os.path.join(base, path)
+    """A path of the registry or of a card: as it is when it is absolute here, else below ``base``; either separator."""
+    if elsewhere(path):
+        raise PathOfAnotherSystem(EXIT_CAPABILITY, "a path of another system, not read here: %s; name it by a relative path" % path)
+    return path if os.path.isabs(path) else os.path.join(base, path.replace("\\", "/"))
 
 
 def read_text(path):

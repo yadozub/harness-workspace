@@ -425,6 +425,19 @@ class RolesOfAProject(Cycle):
         self.assertIn("cannot read", result.stderr)
         self.assertEqual(text_of(self.registry), registry)
 
+    def test_a_project_on_a_path_of_another_system_stops_the_start(self):
+        # a root without a drive where drives name the roots, a drive letter where they do not
+        foreign = "/elsewhere/crew" if os.path.sep == "\\" else "Z:" + chr(92) + "elsewhere" + chr(92) + "crew"
+        for name in ("INDEX.md", "crew.md"):
+            path = os.path.join(self.space, "projects", name)
+            write(path, text_of(path).replace("`%s`" % slashes(self.crew), "`%s`" % foreign))
+        registry, state = text_of(self.registry), text_of(self.status)
+        result = self.begin_as("CREW_MAKER")
+        self.assertRefused(result, 6, [self.journal()])
+        self.assertIn("the project 'crew' cannot be read: a path of another system, not read here: %s" % foreign, result.stderr)
+        self.assertEqual(text_of(self.registry), registry)
+        self.assertEqual(text_of(self.status), state)
+
 
 class Skills(unittest.TestCase):
     def test_init_installs_the_session_skill_with_its_places_filled_in(self):

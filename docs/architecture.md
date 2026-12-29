@@ -21,7 +21,7 @@ Raw transcripts are evidence sources for extraction, not the default loading uni
 
 ### Workspace registry
 
-Maps stable project IDs to absolute or user-configured paths, required agent instructions, and local status documents. A project group may define independent component IDs.
+Maps stable project IDs to absolute or user-configured paths, required agent instructions, and local status documents. A project group may define independent component IDs. A project inside the workspace is named by a path relative to it, so the workspace moves with its projects; a relative path is read with either separator, and a path that is absolute only on another system is named and not read.
 
 ### Session registry
 
@@ -46,7 +46,7 @@ Missing capabilities are reported explicitly. A filesystem adapter provides the 
 
 ### Workspace kit
 
-`tools/workspace.py` makes a workspace from the templates of the repository and registers projects in it: a project, a project group with `--group`, and a component of a group by its id `group/component`. The templates hold the protocol in its general form; a workspace made with `--like` takes the rules, the templates and the decisions of a workspace that exists. A folder is a workspace when it holds `STATUS.md`, `sessions/INDEX.md` and `projects/INDEX.md`; the reminder of a harness serves the nearest folder that does.
+`tools/workspace.py` makes a workspace from the templates of the repository and registers projects in it: a project, a project group with `--group`, and a component of a group by its id `group/component`. The templates hold the protocol in its general form; a workspace made with `--like` takes the rules, the templates and the decisions of a workspace that exists. A folder is a workspace when it holds `STATUS.md`, `sessions/INDEX.md` and `projects/INDEX.md`; the reminder of a harness serves the nearest folder that does. A later `init` keeps every file that exists and writes again the lines of its two skills that hold a place, as long as they still run like their template, so a workspace or a repository which moved is named by its new paths; a line changed by hand stays.
 
 ### Session tool
 

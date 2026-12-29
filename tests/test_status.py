@@ -253,6 +253,55 @@ class Errors(unittest.TestCase):
         self.assertIn("warning: journal of 'atlas-kickoff' does not exist", result.stderr)
         self.assertIn("atlas-kickoff", result.stdout)
 
+    def test_a_relative_path_of_the_card_and_of_the_registry_is_read_with_either_separator(self):
+        folder = copy_fixtures(self)
+        space = os.path.join(folder, "workspace")
+        for path in (os.path.join(space, "projects", "INDEX.md"), os.path.join(space, "projects", "atlas.md")):
+            text = text_of(path)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text.replace("`../projects/atlas`", "`..\\projects\\atlas`"))
+        result = run("--project", "atlas", workspace=space)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Current card: importer errors", result.stdout)
+
+    def test_a_path_of_another_system_is_named_and_not_read(self):
+        folder = copy_fixtures(self)
+        space = os.path.join(folder, "workspace")
+        # a root without a drive where drives name the roots; a drive letter, a server share and a root without one where they do not
+        back = chr(92)
+        foreign = ["/elsewhere/atlas"] if os.path.sep == "\\" else ["Z:" + back + "elsewhere" + back + "atlas", back + back + "server" + back + "share" + back + "atlas", back + "elsewhere" + back + "atlas"]
+        card = os.path.join(space, "projects", "atlas.md")
+        registry = os.path.join(space, "projects", "INDEX.md")
+        card_text, registry_text = text_of(card), text_of(registry)
+        for named_by in ("card", "registry"):
+            if named_by == "registry":  # the card names no directory, so the row of the registry decides
+                with open(card, "w", encoding="utf-8") as handle:
+                    handle.write(card_text.replace("- Local directory: `../projects/atlas`\n", ""))
+                with open(registry, "w", encoding="utf-8") as handle:
+                    handle.write(registry_text.replace("`../projects/atlas`", "`%s`" % foreign[0]))
+            else:
+                with open(card, "w", encoding="utf-8") as handle:
+                    handle.write(card_text.replace("`../projects/atlas`", "`%s`" % foreign[0]))
+            result = run("--project", "atlas", workspace=space)
+            self.assertEqual(result.returncode, EXIT_CAPABILITY, named_by)
+            self.assertIn("a path of another system, not read here: %s" % foreign[0], result.stderr)
+            self.assertIn("name it by a relative path", result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_a_path_is_of_another_system_only_when_it_is_absolute_nowhere_here(self):
+        back = chr(92)
+        server = back + back + "server" + back + "share" + back + "atlas"
+        if os.path.sep == "\\":
+            here = ["C:" + "/elsewhere/atlas", "C:" + back + "elsewhere" + back + "atlas", "//server/share/atlas", server, "relative" + back + "atlas"]
+            other = ["/elsewhere/atlas"]
+        else:
+            here = ["/elsewhere/atlas", "//server/share/atlas", "relative/atlas", "relative" + back + "atlas"]
+            other = ["Z:" + back + "elsewhere" + back + "atlas", "Z:" + "/elsewhere/atlas", server, back + "elsewhere" + back + "atlas"]
+        for path in here:
+            self.assertFalse(status.elsewhere(path), path)
+        for path in other:
+            self.assertTrue(status.elsewhere(path), path)
+
     def test_error_as_json(self):
         result = run("--project", "castor", "--json")
         self.assertEqual(result.returncode, EXIT_UNKNOWN)

@@ -12,7 +12,10 @@ decision folder and ``incoming/README.md``. Each file comes from ``templates/`` 
 written only where no file stands yet, so that a second run changes nothing.
 The skills of the status reader and of the session are installed in
 ``.agents/skills/`` of the new workspace, each with the two lines under
-"Places" filled in: its tool of this repository and the new workspace.
+"Places" filled in: its tool of this repository and the new workspace. A later
+run writes the lines that hold a place again, so that a workspace or a
+repository which moved is named by its new paths; every other line of a skill
+stays as it is, and so does a line that was changed by hand.
 
 With ``--like <workspace>`` the rules come from a workspace that exists: its
 ``AGENTS.md``, its two templates and its ``decisions/`` are copied, so that a
@@ -70,6 +73,7 @@ ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 CELL = re.compile(r"^[^|`\r\n]+$")  # what may go into a cell of the registry, or into a line of the card
 FIELD = re.compile(r"^-\s+([^:`]+):\s*(.*)$")
 DATE = "<YYYY-MM-DD>"
+PLACE = re.compile(r"READER_PATH|TOOL_PATH|WORKSPACE_PATH")  # a place of a skill that init fills in
 
 # what init writes, relative to the workspace
 SKELETON = (
@@ -175,19 +179,68 @@ def put(path, text, created, kept):
 
 
 def skill_text(workspace, skill):
-    """A skill of the repository with its two places filled in."""
+    """A skill of the repository: its template, and the template with its places filled in."""
     name, placeholder, tool = skill
-    text = read_text(os.path.join(ROOT, "skills", name, "SKILL.md"))
-    return text.replace(placeholder, display(os.path.join(ROOT, "tools", tool))).replace("WORKSPACE_PATH", display(workspace))
+    template = read_text(os.path.join(ROOT, "skills", name, "SKILL.md"))
+    filled = template.replace(placeholder, display(os.path.join(ROOT, "tools", tool))).replace("WORKSPACE_PATH", display(workspace))
+    return template, filled
+
+
+def follows(line, model):
+    """Whether a line of a skill still runs like the line of its template, with its places filled in.
+
+    A place between backticks may hold a space. A place inside a command may not, so that a flag
+    added by hand next to it is seen as a change and the line is kept.
+    """
+    pieces = PLACE.split(model)
+    pattern = "^"
+    for index, piece in enumerate(pieces[:-1]):
+        room = "[^`\\n]+" if piece.endswith("`") or pieces[index + 1].startswith("`") else "\\S+"
+        pattern += re.escape(piece) + "(%s)" % room
+    return re.match(pattern + re.escape(pieces[-1]) + "$", line) is not None
+
+
+def placed_again(path, template, filled):
+    """The text of a skill that is already in a workspace with its places written again; ``None`` when nothing changes.
+
+    A line of the file that runs like a line of the template holding a place takes that line as the kit
+    writes it now, so that a workspace or a repository which moved is named by its new paths. Every
+    other line stays, and so does a line a person changed.
+    """
+    lines = read_text(path).split("\n")
+    changed = False
+    for model, line in zip(template.split("\n"), filled.split("\n")):
+        if not PLACE.search(model):
+            continue
+        for index, current in enumerate(lines):
+            if follows(current, model):
+                changed = changed or current != line
+                lines[index] = line
+                break
+    return "\n".join(lines) if changed else None
+
+
+def put_skill(path, template, filled, created, kept, updated):
+    """Write a skill of the kit: a new file, or the places of a file that is already there."""
+    if not os.path.exists(path):
+        write_text(path, filled)
+        created.append(display(path))
+        return
+    text = placed_again(path, template, filled)
+    if text is None:
+        kept.append(display(path))
+    else:
+        write_text(path, text, crlf=windows_ends(path))
+        updated.append(display(path))
 
 
 def init(args):
-    """Make a workspace in a folder; return the files that were written and those that were left alone."""
+    """Make a workspace in a folder; return the files that were written, those that were left alone and the skills whose places changed."""
     workspace = os.path.abspath(args.directory)
     like = os.path.abspath(args.like) if args.like else ""
     if like and not os.path.isfile(os.path.join(like, "AGENTS.md")):
         raise KitError(EXIT_NOT_WORKSPACE, "not a workspace, it has no AGENTS.md: %s" % display(like))
-    created, kept = [], []
+    created, kept, updated = [], [], []
     for relative in SKELETON:
         if like and relative in INHERITED:
             text = read_text(os.path.join(like, *parts(relative)))
@@ -200,8 +253,9 @@ def init(args):
             if os.path.isfile(path):
                 put(os.path.join(workspace, "decisions", name), read_text(path), created, kept)
     for skill in SKILLS:
-        put(os.path.join(workspace, ".agents", "skills", skill[0], "SKILL.md"), skill_text(workspace, skill), created, kept)
-    return created, kept
+        template, filled = skill_text(workspace, skill)
+        put_skill(os.path.join(workspace, ".agents", "skills", skill[0], "SKILL.md"), template, filled, created, kept, updated)
+    return created, kept, updated
 
 
 def fill_card(template, values):
@@ -477,13 +531,16 @@ def main(argv=None):
             pass
     try:
         if args.command == "init":
-            created, kept = init(args)
+            created, kept, updated = init(args)
             print("Workspace: %s" % display(os.path.abspath(args.directory)))
             print("Created: %d" % len(created))
             for path in created:
                 print("  " + path)
             print("Kept, a file was already there: %d" % len(kept))
             for path in kept:
+                print("  " + path)
+            print("Updated, a place of a skill changed: %d" % len(updated))
+            for path in updated:
                 print("  " + path)
             print("Next: open the folder in a harness, then register a project with add-project.")
         else:

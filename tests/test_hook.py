@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -41,6 +40,21 @@ class Closed:
 
 hook, workspace = sys.argv[1], sys.argv[2]
 sys.stdout = Closed()
+sys.argv = [hook, "prompt", "--workspace", workspace, "--session", "abc"]
+runpy.run_path(hook, run_name="__main__")
+'''
+REFUSED_REPLACE = '''
+import os
+import runpy
+import sys
+
+
+def refuse(source, target):
+    raise OSError("the marker cannot be replaced")
+
+
+os.replace = refuse
+hook, workspace = sys.argv[1], sys.argv[2]
 sys.argv = [hook, "prompt", "--workspace", workspace, "--session", "abc"]
 runpy.run_path(hook, run_name="__main__")
 '''
@@ -83,6 +97,14 @@ def call(*args, project=None, cwd=None, script=HOOK, stdin=None, wait=None):
 
 def run(event, workspace, session="abc", **options):
     return call(event, "--workspace", workspace, "--session", session, project=workspace, **options)
+
+
+def refused(workspace):
+    """Run the prompt of the reminder where the marker cannot be replaced, the same way on every system."""
+    command = [sys.executable, "-I", "-c", REFUSED_REPLACE, HOOK, workspace]
+    env = {name: value for name, value in os.environ.items() if name not in AMBIENT}
+    env[PROJECT_VARIABLE] = workspace
+    return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env, cwd=workspace)
 
 
 def document(event, session="abc", cwd=None):
@@ -391,14 +413,12 @@ class Prompt(unittest.TestCase):
         age(workspace)
         touch(workspace)
         run("stop", workspace)
-        os.chmod(marker_path(workspace), stat.S_IREAD)
-        self.addCleanup(os.chmod, marker_path(workspace), stat.S_IWRITE)
-        result = run("prompt", workspace)
+        # a read-only marker refuses the write on one system only; a refused replacement does so on every one
+        result = refused(workspace)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertIs(log_records(workspace)[-1]["saved"], False)
         self.assertEqual(marker(workspace)["pending"], ["lighthouse-check"])
-        os.chmod(marker_path(workspace), stat.S_IWRITE)
         self.assertIn("lighthouse-check", delivered(run("prompt", workspace))["additionalContext"])
 
     def test_the_reminder_comes_back_when_it_cannot_be_printed(self):

@@ -37,7 +37,8 @@ Exit codes:
     4  the name is not valid, a text would break the registry, the name has
        an open row already, or more than one open row carries it
     5  no open row of this session
-    6  a file cannot be read or written
+    6  a file cannot be read or written, or a project named with ``--project``
+       stands on a path that is absolute only on another system
     7  the side of this session is barred in a project it names, and the
        work was not asked for directly (``--instructed``)
 """
@@ -171,6 +172,8 @@ def role_notes(folder, tags, instructed):
     for tag in tags:
         try:
             roles = status.role_state(status.resolve_project(folder, tag), os.environ)
+        except status.PathOfAnotherSystem as error:
+            raise SessionError(EXIT_IO, "the project '%s' cannot be read: %s" % (tag, error))
         except status.ReaderError as error:
             if error.code == status.EXIT_UNREADABLE:
                 raise SessionError(EXIT_IO, str(error))
