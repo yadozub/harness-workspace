@@ -84,6 +84,18 @@ python -I tools/session.py [--workspace <dir>] close --name <name> --result "<te
 
 The skill of the session is installed the same way as the one of the reader: `init` puts `skills/workspace-session/` into a new workspace; by hand, copy the folder to `<workspace>/.agents/skills/workspace-session/` and fill in the two lines under "Places". A session claims its row before the first change to a shared file and closes it when the result is in the journal.
 
+## A brief for a handoff
+
+A session that is started from outside often runs without an approval on its routine calls, so its brief has to say what it may change. One command writes such a brief:
+
+```sh
+python -I tools/handoff.py [--workspace <dir>] --goal "<text>" [--project <id>[,<id>...]] [--may "<path>"...] [--review] [--out <file>]
+```
+
+The brief says that it is an automated handoff, states the goal and names the command of the status reader — for each project given, or for the whole workspace — so that the receiving session takes the state from the output of the reader and not from a retelling; when a project states the roles of its sides, the brief says so and the reader names the side. It then says what may be changed: by default nothing but the journal and the row of the session in the registry, plus every path given with `--may`, relative to the workspace or absolute. It names what is never done without a direct instruction — a commit or a publication, a deletion, a live operation, spending — and the steps of the protocol: a row opened with the session skill, a journal, the row closed. The last part says what comes back: for `--review`, defects with file, line and a way to reproduce, and the checks with their outcomes; otherwise the result, the checks, the limits and the next step.
+
+The words follow the language of the registry. Without `--workspace` the nearest workspace at or above the current directory is taken. An unknown project, an empty goal and an empty path end with exit code 4 and write nothing. The brief is text: how it reaches a session is left to the harness.
+
 ## Roles of the sides in a project
 
 A project can state what each harness does in it. The file is `ROLES.md` in the directory of the project, or the one its card names on a line `- Roles: <path>`:
