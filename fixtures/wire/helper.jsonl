@@ -1,0 +1,4 @@
+{"type":"metadata","protocol_version":"1.5","created_at":1790000030000,"min_protocol_version":"1.5"}
+{"type":"turn.prompt","agentId":"helper","input":[{"type":"text","text":"Count the files."}],"origin":{"kind":"user"},"promptId":"h-1","turnId":0,"trigger":"normal","time":1790000030010}
+{"type":"context.append_loop_event","agentId":"helper","event":{"type":"content.part","uuid":"h-b-1","turnId":"0","step":1,"block":0,"part":{"type":"text","text":"2 files."},"startedAt":1790000030011,"durationMs":2},"time":1790000030011}
+{"type":"turn.ended","agentId":"helper","turnId":0,"reason":"completed","durationMs":9,"requestId":"r-h","replyModel":{"provider":"fixture","model":"fixture"},"modelSteps":[],"continuation":"none","time":1790000030012}

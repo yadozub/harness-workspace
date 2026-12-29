@@ -96,6 +96,16 @@ The brief says that it is an automated handoff, states the goal and names the co
 
 The words follow the language of the registry. Without `--workspace` the nearest workspace at or above the current directory is taken. An unknown project, an empty goal and an empty path end with exit code 4 and write nothing. The brief is text: how it reaches a session is left to the harness.
 
+## A readable view of an export
+
+An export of a session is an archive of a harness, and what happened in the session sits in its protocol log as records that a person does not read. One command renders that log as Markdown:
+
+```sh
+python -I tools/transcript.py <export.zip | wire.jsonl> [--max <chars>] [--full] [--out <file>]
+```
+
+The view shows each turn in order: the prompt of the user, what was injected into the session — a hook, the date — the text the agent wrote, each tool call with its command or its arguments and the start of its result, and how the turn ended. A thinking part and a tool result are cut to 400 characters unless `--max` says otherwise, and `--full` shows them whole; a prompt and a reply are never cut. The header names the protocol, every log of the archive, the records that were left out — the profile, the tool schemas, the context, the usage — and a record the tool does not know, and counts the lines that could not be read; none of them stops the view. From an archive only the logs under `agents/` are read, the main agent first; the manifest and the logs of the archive are left alone. The wire format is the one of harness B, protocol 1.5 (B-E16 in the capability matrix); an export of another harness was not examined. The view holds what the session held: read it where the session ran.
+
 ## Roles of the sides in a project
 
 A project can state what each harness does in it. The file is `ROLES.md` in the directory of the project, or the one its card names on a line `- Roles: <path>`:

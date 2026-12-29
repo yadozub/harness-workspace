@@ -525,11 +525,13 @@ class Roles(unittest.TestCase):
 class Fixtures(unittest.TestCase):
     def test_fixtures_hold_no_personal_paths(self):
         # the home-path piece is assembled so that the release check does not see a home path here
-        pattern = re.compile(r"[A-Za-z]:[\\/]|Users[\\/]|" + "/ho" + r"me/|\\")
+        machine = r"[A-Za-z]:[\\/]|Users[\\/]|" + "/ho" + r"me/"
         found = []
         for folder, _dirs, files in os.walk(FIXTURES):
             for name in files:
                 path = os.path.join(folder, name)
+                # a log of JSON lines writes a line break as a backslash: in it only a path of a machine is looked for
+                pattern = re.compile(machine) if name.endswith(".jsonl") else re.compile(machine + r"|\\")
                 with open(path, encoding="utf-8") as handle:
                     if pattern.search(handle.read()):
                         found.append(os.path.relpath(path, FIXTURES))
