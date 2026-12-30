@@ -12,10 +12,13 @@ decision folder and ``incoming/README.md``. Each file comes from ``templates/`` 
 written only where no file stands yet, so that a second run changes nothing.
 The skills of the status reader and of the session are installed in
 ``.agents/skills/`` of the new workspace, each with the two lines under
-"Places" filled in: its tool of this repository and the new workspace. A later
-run writes the lines that hold a place again, so that a workspace or a
-repository which moved is named by its new paths; every other line of a skill
-stays as it is, and so does a line that was changed by hand.
+"Places" filled in: its tool of this repository and the new workspace. Next to
+them the launcher of the reminder is written, ``.agents/hooks/hook.py``, which
+the rule of a hook in a harness names: it runs the hook of this repository
+by a path that stays while the repository moves. A later run writes the
+lines that hold a place again, so that a workspace or a repository which moved
+is named by its new paths; every other line of these files stays as it is,
+and so does a line that was changed by hand.
 
 With ``--like <workspace>`` the rules come from a workspace that exists: its
 ``AGENTS.md``, its two templates and its ``decisions/`` are copied, so that a
@@ -73,7 +76,8 @@ ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 CELL = re.compile(r"^[^|`\r\n]+$")  # what may go into a cell of the registry, or into a line of the card
 FIELD = re.compile(r"^-\s+([^:`]+):\s*(.*)$")
 DATE = "<YYYY-MM-DD>"
-PLACE = re.compile(r"READER_PATH|TOOL_PATH|WORKSPACE_PATH")  # a place of a skill that init fills in
+PLACE = re.compile(r"READER_PATH|TOOL_PATH|WORKSPACE_PATH|HOOK_PATH")  # a place of a skill or of the launcher that init fills in
+LAUNCHER = os.path.join(".agents", "hooks", "hook.py")  # the launcher of the reminder, which the rule of a hook names
 
 # what init writes, relative to the workspace
 SKELETON = (
@@ -186,8 +190,14 @@ def skill_text(workspace, skill):
     return template, filled
 
 
+def launcher_text():
+    """The launcher of the reminder: its template, and the template with the place of the hook filled in."""
+    template = read_text(os.path.join(TEMPLATES, "hooks", "hook.py"))
+    return template, template.replace("HOOK_PATH", display(os.path.join(ROOT, "tools", "hook.py")))
+
+
 def follows(line, model):
-    """Whether a line of a skill still runs like the line of its template, with its places filled in.
+    """Whether a line of a file still runs like the line of its template, with its places filled in.
 
     A place between backticks may hold a space. A place inside a command may not, so that a flag
     added by hand next to it is seen as a change and the line is kept.
@@ -201,7 +211,7 @@ def follows(line, model):
 
 
 def placed_again(path, template, filled):
-    """The text of a skill that is already in a workspace with its places written again; ``None`` when nothing changes.
+    """The text of a file that is already in a workspace with its places written again; ``None`` when nothing changes.
 
     A line of the file that runs like a line of the template holding a place takes that line as the kit
     writes it now, so that a workspace or a repository which moved is named by its new paths. Every
@@ -220,8 +230,8 @@ def placed_again(path, template, filled):
     return "\n".join(lines) if changed else None
 
 
-def put_skill(path, template, filled, created, kept, updated):
-    """Write a skill of the kit: a new file, or the places of a file that is already there."""
+def put_placed(path, template, filled, created, kept, updated):
+    """Write a file whose places the kit fills, a skill or the launcher: a new file, or the places of one that is already there."""
     if not os.path.exists(path):
         write_text(path, filled)
         created.append(display(path))
@@ -235,7 +245,7 @@ def put_skill(path, template, filled, created, kept, updated):
 
 
 def init(args):
-    """Make a workspace in a folder; return the files that were written, those that were left alone and the skills whose places changed."""
+    """Make a workspace in a folder; return the files that were written, those that were left alone and those whose places changed."""
     workspace = os.path.abspath(args.directory)
     like = os.path.abspath(args.like) if args.like else ""
     if like and not os.path.isfile(os.path.join(like, "AGENTS.md")):
@@ -254,7 +264,9 @@ def init(args):
                 put(os.path.join(workspace, "decisions", name), read_text(path), created, kept)
     for skill in SKILLS:
         template, filled = skill_text(workspace, skill)
-        put_skill(os.path.join(workspace, ".agents", "skills", skill[0], "SKILL.md"), template, filled, created, kept, updated)
+        put_placed(os.path.join(workspace, ".agents", "skills", skill[0], "SKILL.md"), template, filled, created, kept, updated)
+    template, filled = launcher_text()
+    put_placed(os.path.join(workspace, *LAUNCHER.split("/")), template, filled, created, kept, updated)
     return created, kept, updated
 
 
@@ -539,7 +551,7 @@ def main(argv=None):
             print("Kept, a file was already there: %d" % len(kept))
             for path in kept:
                 print("  " + path)
-            print("Updated, a place of a skill changed: %d" % len(updated))
+            print("Updated, a place changed: %d" % len(updated))
             for path in updated:
                 print("  " + path)
             print("Next: open the folder in a harness, then register a project with add-project.")

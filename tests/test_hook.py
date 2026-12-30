@@ -618,5 +618,62 @@ class NeverFails(unittest.TestCase):
         self.assertFalse(log_records(workspace)[-1]["ok"])
 
 
+class Launcher(unittest.TestCase):
+    """The launcher that ``init`` writes into a workspace runs the reminder for a rule that names it."""
+
+    def launcher(self, workspace):
+        """Write the launcher into a workspace, the way the kit does, and return its path."""
+        kit = os.path.join(ROOT, "tools", "workspace.py")
+        command = [sys.executable, "-I", kit, "init", workspace]
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return os.path.join(workspace, ".agents", "hooks", "hook.py")
+
+    def test_the_launcher_runs_the_hook_and_passes_the_arguments_on(self):
+        workspace = copy_fixtures(self)
+        script = self.launcher(workspace)
+        first = run("start", workspace)
+        second = call("start", "--workspace", workspace, "--session", "abc", project=workspace, script=script)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(second.stdout, first.stdout)
+        self.assertEqual([record["event"] for record in log_records(workspace)], ["start", "start"])
+        self.assertTrue(log_records(workspace)[-1]["ok"])
+        age(workspace)
+        touch(workspace)
+        call("stop", "--workspace", workspace, "--session", "abc", project=workspace, script=script)
+        reminder = call("prompt", "--workspace", workspace, "--session", "abc", project=workspace, script=script)
+        self.assertEqual(reminder.returncode, 0, reminder.stderr)
+        self.assertEqual([record["event"] for record in log_records(workspace)], ["start", "start", "stop", "prompt"])
+        self.assertIn("lighthouse-check", injected(reminder))
+
+    def test_the_launcher_reads_the_session_from_the_event_document(self):
+        workspace = copy_fixtures(self)
+        script = self.launcher(workspace)
+        direct = call("start", "--workspace", workspace, "--session", "-", project=workspace, stdin=document("start"))
+        result = call("start", "--workspace", workspace, "--session", "-", project=workspace, script=script, stdin=document("start"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, direct.stdout)
+        self.assertIn("Active tasks: 2", injected(result))
+        records = log_records(workspace)
+        self.assertEqual([record["event"] for record in records], ["start", "start"])
+        self.assertEqual(records[1]["project"], records[0]["project"])
+        self.assertTrue(marker(workspace))
+
+    def test_a_missing_hook_makes_the_launcher_silent(self):
+        workspace = copy_fixtures(self)
+        script = self.launcher(workspace)
+        with open(script, encoding="utf-8") as handle:
+            text = handle.read()
+        with open(script, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text.replace('HOOK = "', 'HOOK = "/gone/before/', 1))
+        for arguments in (("start", "--session", "abc"), ("prompt", "--session", "abc"), ("stop", "--session", "-")):
+            with self.subTest(arguments=arguments):
+                result = call(*(arguments + ("--workspace", workspace)), project=workspace, script=script, stdin=document("start"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "")
+        self.assertFalse(os.path.exists(os.path.join(workspace, "hooks")))
+
+
 if __name__ == "__main__":
     unittest.main()

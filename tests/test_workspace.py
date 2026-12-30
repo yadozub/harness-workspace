@@ -16,6 +16,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KIT = os.path.join(ROOT, "tools", "workspace.py")
 READER = os.path.join(ROOT, "tools", "status.py")
+HOOK = os.path.join(ROOT, "tools", "hook.py")
 SKELETON = (
     "AGENTS.md",
     "STATUS.md",
@@ -27,6 +28,7 @@ SKELETON = (
     "decisions/README.md",
 )
 SKILL = os.path.join(".agents", "skills", "status-reader", "SKILL.md")
+LAUNCHER = os.path.join(".agents", "hooks", "hook.py")
 ROW = "| `%s` | %s | `%s` | [Card](%s.md) | `AGENTS.md` | STATUS.md |"
 RUSSIAN_CARD = """# <Название проекта>
 
@@ -129,7 +131,7 @@ def made_workspace(case, folder=None):
 class Init(unittest.TestCase):
     def test_the_skeleton_and_the_skill_are_made_and_the_reader_reads_the_workspace(self):
         space = made_workspace(self)
-        for relative in SKELETON + (SKILL,):
+        for relative in SKELETON + (SKILL, LAUNCHER):
             self.assertTrue(os.path.isfile(os.path.join(space, *relative.split("/"))), relative)
         result = reader(space)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -179,7 +181,36 @@ class Init(unittest.TestCase):
         self.assertEqual(snapshot(space), before)
         self.assertIn("Created: 0", again.stdout)
         self.assertIn("Kept, a file was already there: %d" % len(before), again.stdout)
-        self.assertIn("Updated, a place of a skill changed: 0", again.stdout)
+        self.assertIn("Updated, a place changed: 0", again.stdout)
+
+    def test_the_launcher_names_the_hook_of_the_repository(self):
+        space = made_workspace(self)
+        launcher = text_of(os.path.join(space, *LAUNCHER.split("/")))
+        self.assertNotIn("HOOK_PATH", launcher)
+        self.assertIn('HOOK = "%s"' % slashes(HOOK), launcher)
+        self.assertEqual(launcher, text_of(os.path.join(ROOT, "templates", "hooks", "hook.py")).replace("HOOK_PATH", slashes(HOOK)))
+
+    def test_a_repository_that_moved_is_named_in_the_launcher_by_its_new_place(self):
+        space = made_workspace(self)
+        path = os.path.join(space, *LAUNCHER.split("/"))
+        write(path, text_of(path).replace(slashes(HOOK), "/gone" + slashes(HOOK)))
+        result = kit("init", space)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Updated, a place changed: 1", result.stdout)
+        launcher = text_of(path)
+        self.assertIn('HOOK = "%s"' % slashes(HOOK), launcher)
+        self.assertNotIn("/gone", launcher)
+        self.assertIn("Updated, a place changed: 0", kit("init", space).stdout)
+
+    def test_a_line_of_the_launcher_that_was_changed_by_hand_stays(self):
+        space = made_workspace(self)
+        path = os.path.join(space, *LAUNCHER.split("/"))
+        edited = 'HOOK = os.environ.get("REMINDER", "%s")' % slashes(HOOK)
+        write(path, text_of(path).replace('HOOK = "%s"' % slashes(HOOK), edited))
+        result = kit("init", space)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Updated, a place changed: 0", result.stdout)
+        self.assertIn(edited, text_of(path))
 
     def test_a_moved_workspace_gets_its_new_place_in_the_skills(self):
         folder = scratch(self)
@@ -190,13 +221,14 @@ class Init(unittest.TestCase):
         shutil.move(old, moved)
         result = kit("init", moved)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Updated, a place of a skill changed: 2", result.stdout)
+        self.assertIn("Updated, a place changed: 2", result.stdout)
         for name in ("status-reader", "workspace-session"):
             skill = text_of(os.path.join(moved, ".agents", "skills", name, "SKILL.md"))
             self.assertIn(slashes(moved), skill)
             self.assertNotIn(slashes(old), skill)
             self.assertNotIn("WORKSPACE_PATH", skill)
-        self.assertIn("Updated, a place of a skill changed: 0", kit("init", moved).stdout)
+        self.assertIn('HOOK = "%s"' % slashes(HOOK), text_of(os.path.join(moved, *LAUNCHER.split("/"))), "the repository did not move")
+        self.assertIn("Updated, a place changed: 0", kit("init", moved).stdout)
 
     def test_a_line_of_a_skill_that_was_changed_by_hand_stays(self):
         folder = scratch(self)
