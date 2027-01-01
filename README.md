@@ -96,6 +96,17 @@ The brief says that it is an automated handoff, states the goal and names the co
 
 The words follow the language of the registry. Without `--workspace` the nearest workspace at or above the current directory is taken. An unknown project, an empty goal and an empty path end with exit code 4 and write nothing. The brief is text: how it reaches a session is left to the harness.
 
+## A headless handoff into harness A
+
+The bundled command-line entry of harness A runs one prompt from a shell, resumes a session with `--resume` or `--continue`, and with `--json` ends with a document that names the session and holds the answer. It takes no model as an argument, and as installed it does not read the settings of the application: a new session ends with `Select a model before sending a message` while a model is selected in the application. One command names the model such a session should get, and another runs it and checks what served the turn:
+
+```sh
+python -I tools/headless.py select [--cwd <dir>]
+python -I tools/headless.py run <entry> --cwd <dir> (--prompt "<text>" | --file <file>) [--resume <id> | --continue]
+```
+
+`select` reads the settings of the application and names the selection of the workspace — `currentModelSelectionByWorkspace[cwd]`, read with either separator and letter case — then the global current selection, then the configured default of the provider configuration. Provider, model and reasoning options are kept as written, and the line ends with the source that was taken. `run` sends the prompt through the entry in the environment of a plain shell: the variables the application injects into a session are dropped, so the run answers as it would from another process. The writing tools are removed and the mode is `plan`, unless `--allow-tools` or `--mode` says otherwise. The run then reads from the log of the application which provider and model served the main turns of a new session: when that is not the selection `select` named, the run ends with exit code 5, since a model was chosen at random. A resumed or continued session keeps the model stored in it and is reported, not compared. With no selection anywhere nothing is started and exit code 3 says that one is required; a failed entry ends with code 6 and prints its message as it is. Nothing of the configuration or of the credentials is written or printed — the settings and the provider configuration are read for the selection alone. Against the entry as shipped the run ends with code 6 and the message of the first paragraph; the check records that until the entry takes the selection itself — on the machine of the check by a local patch that stays outside the product (A-E20 in the capability matrix).
+
 ## A readable view of an export
 
 An export of a session is an archive of a harness, and what happened in the session sits in its protocol log as records that a person does not read. One command renders that log as Markdown:
