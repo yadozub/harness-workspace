@@ -160,12 +160,16 @@ class HeadlessError(Exception):
         self.code = code
 
 
+def reason(error):
+    return getattr(error, "strerror", None) or error
+
+
 def read_json(path, what):
     try:
         with open(path, encoding="utf-8-sig") as handle:
             return json.load(handle)
     except OSError as error:
-        raise HeadlessError(EXIT_UNREADABLE, "the %s cannot be read: %s" % (what, error.strerror or error))
+        raise HeadlessError(EXIT_UNREADABLE, "the %s cannot be read: %s" % (what, reason(error)))
     except ValueError:
         raise HeadlessError(EXIT_UNREADABLE, "the %s does not hold JSON: %s" % (what, path))
 
@@ -175,7 +179,7 @@ def read_text(path):
         with open(path, encoding="utf-8-sig") as handle:
             return handle.read()
     except (OSError, ValueError) as error:
-        raise HeadlessError(EXIT_UNREADABLE, "the file of the prompt cannot be read: %s" % (error.strerror or error))
+        raise HeadlessError(EXIT_UNREADABLE, "the file of the prompt cannot be read: %s" % reason(error))
 
 
 def complete(selection):
@@ -287,7 +291,7 @@ def records(log_dir, session_id, days):
                         continue
                     if isinstance(record, dict) and record.get("sessionId") == session_id:
                         yield record
-        except OSError:
+        except (OSError, UnicodeError):
             continue
 
 
@@ -485,6 +489,8 @@ def run(args):
         raise HeadlessError(EXIT_ENTRY_FAILED, "the entry cannot be started: %s" % (error.strerror or error))
     except UnicodeEncodeError:
         raise HeadlessError(EXIT_BAD_INPUT, "the command line must be usable UTF-8")
+    except ValueError:
+        raise HeadlessError(EXIT_BAD_INPUT, "the command line contains a null byte")
     tree = Tree(process)
     try:
         # the output is not read on after the limit: a process outside the tree may hold it, and the tool would wait for that process

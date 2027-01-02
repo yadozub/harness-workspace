@@ -2,12 +2,14 @@
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -30,6 +32,14 @@ class WorkspaceKit(unittest.TestCase):
         self.output = os.path.join(self.folder, "package")
         self.archive = os.path.join(self.folder, "workspace-kit.zip")
 
+    def source_copy(self):
+        root = os.path.join(self.folder, "source")
+        for relative in kit.files():
+            target = os.path.join(root, relative)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copyfile(os.path.join(ROOT, relative), target)
+        return root
+
     def test_the_package_is_complete_and_has_no_external_or_sensitive_material(self):
         result = kit.build(self.output, self.archive)
         self.assertTrue(os.path.isfile(os.path.join(self.output, "SKILL.md")))
@@ -42,6 +52,7 @@ class WorkspaceKit(unittest.TestCase):
                     text = package.read(name).decode("utf-8")
                     self.assertNotIn("http://", text, name)
                     self.assertNotIn("https://", text, name)
+                    self.assertIsNone(re.search(r"[A-Za-z]:[\\/]|/ho" + r"me/|/Use" + r"rs/", text), name)
         self.assertIn("SKILL.md", names)
         self.assertIn("tools/workspace.py", names)
         self.assertIn("tools/status.py", names)
@@ -75,14 +86,57 @@ class WorkspaceKit(unittest.TestCase):
         self.assertEqual((first["files"], first["bytes"], first["sha256"]), (second["files"], second["bytes"], second["sha256"]))
         self.assertEqual(sha256(self.archive), sha256(second_archive))
 
-    def test_a_nonempty_output_is_rejected(self):
-        os.makedirs(self.output)
-        with open(os.path.join(self.output, "keep.txt"), "w", encoding="utf-8") as handle:
-            handle.write("keep")
-        with self.assertRaisesRegex(RuntimeError, "absent or empty"):
+    def test_secret_cache_and_binary_files_never_reach_the_package(self):
+        source = self.source_copy()
+        planted = (
+            os.path.join("skills", ".env"),
+            os.path.join("skills", "private.key"),
+            os.path.join("templates", "credentials", "token.pem"),
+            os.path.join("templates", "__pycache__", "cache.pyc"),
+            os.path.join("skills", "debug.log"),
+            os.path.join("templates", "binary.bin"),
+        )
+        for relative in planted:
+            target = os.path.join(source, relative)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as handle:
+                handle.write(b"do not package")
+        with mock.patch.object(kit, "ROOT", source):
             kit.build(self.output, self.archive)
-        with open(os.path.join(self.output, "keep.txt"), encoding="utf-8") as handle:
-            self.assertEqual(handle.read(), "keep")
+        with zipfile.ZipFile(self.archive) as package:
+            names = set(package.namelist())
+        for relative in planted:
+            self.assertNotIn(relative, names)
+
+    def test_repeated_builds_replace_the_package_and_a_missing_source_preserves_it(self):
+        first = kit.build(self.output, self.archive)
+        stale = os.path.join(self.output, "stale.txt")
+        with open(stale, "w", encoding="utf-8") as handle:
+            handle.write("stale")
+        second = kit.build(self.output, self.archive)
+        self.assertEqual(first["sha256"], second["sha256"])
+        self.assertFalse(os.path.exists(stale))
+        source = self.source_copy()
+        os.remove(os.path.join(source, "tools", "hook.py"))
+        before = sha256(self.archive)
+        with mock.patch.object(kit, "ROOT", source), self.assertRaisesRegex(RuntimeError, "missing package source"):
+            kit.build(self.output, self.archive)
+        self.assertEqual(sha256(self.archive), before)
+        self.assertEqual([name for name in os.listdir(self.folder) if name.startswith(".workspace-kit-")], [])
+
+    def test_crlf_sources_produce_the_same_zip(self):
+        first = kit.build(self.output, self.archive)
+        source = self.source_copy()
+        for relative in kit.files():
+            path = os.path.join(source, relative)
+            if relative.endswith((".md", ".py")):
+                with open(path, "rb") as handle:
+                    data = handle.read()
+                with open(path, "wb") as handle:
+                    handle.write(data.replace(b"\n", b"\r\n"))
+        with mock.patch.object(kit, "ROOT", source):
+            second = kit.build(os.path.join(self.folder, "crlf-package"), self.archive)
+        self.assertEqual(first["sha256"], second["sha256"])
 
     def test_the_package_creates_a_workspace_and_runs_a_session(self):
         kit.build(self.output, self.archive)
@@ -115,6 +169,11 @@ class WorkspaceKit(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         done = call(os.path.join(extracted, "tools", "session.py"), "--workspace", workspace, "close", "--name", "zip-check", "--result", "works", "--next", "none")
         self.assertEqual(done.returncode, 0, done.stderr)
+        project = os.path.join(self.folder, "project")
+        os.makedirs(project)
+        done = call(os.path.join(extracted, "tools", "workspace.py"), "add-project", "demo", "--directory", project, "--workspace", workspace, "--init-status")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(workspace, "projects", "demo.md")))
 
 
 if __name__ == "__main__":

@@ -868,6 +868,21 @@ class Identifier(RunFixture, unittest.TestCase):
         self.assertEqual(result["invalidSessionId"], r'text with a lone surrogate, "\ud800"')
         self.assertIsNone(result["served"])
 
+    def test_nul_in_prompt_and_resume_is_rejected_without_a_traceback(self):
+        for arguments in (("--prompt", "a\x00b"), ("--prompt", "x", "--resume", "sess\x00fake")):
+            result, error = self.run_in_process(*arguments)
+            self.assertEqual(error.code, 4)
+            self.assertIn("null byte", str(error))
+            self.assertFalse(os.path.exists(self.record), "the entry was started for a null byte")
+
+    def test_surrogate_file_and_log_dir_are_named_without_a_traceback(self):
+        with self.assertRaises(headless.HeadlessError) as caught:
+            headless.read_text("\ud800")
+        self.assertEqual(caught.exception.code, 2)
+        result, error = self.run_in_process("--prompt", "x", "--log-dir", "\ud800")
+        self.assertIsNone(error, error)
+        self.assertIsNone(result["served"])
+
     def test_a_lone_surrogate_in_the_report_is_replaced_in_json_and_text_modes(self):
         self.env["FAKE_ENTRY_ANSWER_RAW"] = r'"\udfff"'
         result = self.run_tool("--prompt", "Which encoding is this?")
