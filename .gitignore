@@ -1,4 +1,5 @@
 __pycache__/
+build/
 NEXT_STEP.md
 TASKS.md
 docs/decisions.md

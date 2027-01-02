@@ -124,6 +124,16 @@ timeout 960 python -I tools/headless.py run <entry> --cwd <dir> --prompt "<text>
 
 Into a pipe or a file the tool writes UTF-8 with replacement for unencodable characters, whatever the locale of the system, a message about a wrong argument included; into a terminal, the encoding of the terminal with the same replacement. This applies from the first line, before arguments are parsed, so a lone surrogate cannot stop the report.
 
+## A self-contained workspace skill
+
+One command builds a package for skill distribution, with `SKILL.md` at its root, the Python tools and templates needed to make and use a workspace, and the licence:
+
+```sh
+python -I tools/package_workspace_kit.py [--out <empty-dir>] [--zip <file>]
+```
+
+The default output is `build/workspace-kit/` and `build/workspace-kit.zip`; `build/` is ignored by git. The build includes only allowlisted sources: `workspace.py`, `status.py`, `session.py`, `handoff.py`, `hook.py`, the templates and both skill templates. It contains no working documents, real sessions, production material, secrets, caches, git metadata or outside links. The root `SKILL.md` instructs an agent how to initialize a workspace, read its status, open and close a session, register a project and write a handoff brief. Compatibility is limited to an agent that can read `SKILL.md` and run Python; there are no external dependencies or downloads. Two builds from identical sources produce the same SHA-256. `tests/test_workspace_kit.py` checks the contents, the size limit, a nonempty-output refusal, reproducibility and the full flow from a clean ZIP extraction. Uploading the package is a separate decision.
+
 ## A readable view of an export
 
 An export of a session is an archive of a harness, and what happened in the session sits in its protocol log as records that a person does not read. One command renders that log as Markdown:
