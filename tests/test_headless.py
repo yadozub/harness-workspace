@@ -5,6 +5,7 @@ Run from the project root:
     python -I -m unittest discover -s tests -v
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -14,27 +15,41 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "tools", "headless.py")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-import headless  # noqa: E402  — the tool itself, for its way of opening the session storage
+import headless  # noqa: E402  — the tool itself, for its way of opening the session storage and of ending a run
 
 PLAN = {"providerId": "account:plan-of-the-test", "modelId": "model-a", "options": {"reasoningLevel": "high"}}
 GLOBAL = {"providerId": "account:plan-of-the-test", "modelId": "model-b", "options": {"reasoningLevel": "max"}}
 START_EVENT = "bootstrap.app.startup.runtime_config.completed"
+DELAY = 5  # seconds until a process the entry started writes its marker, if it is running still
+THE_SYSTEM = "nt"  # os.name of the system where the entry is put into a job; elsewhere it starts a session of its own
+WARNINGS = ("-W", "always::ResourceWarning")  # with it the interpreter prints every file left open, and that spoils the message of the tool
 
 # A stand-in for the bundled entry: it answers with the document the entry prints, writes what it was given to a record
 # and, when asked, a line of the log of the application; the test tells it what to do through the environment.
-# It may sleep first, and then it writes the record: a run that ends it early leaves no record.
+# It may start a process first, and it may sleep before it writes the record: a run that ends it early leaves no record.
 # It is run by the interpreter of the test itself, through --runtime.
 FAKE_ENTRY = '''
-import json, os, sys, time
+import json, os, subprocess, sys, time
 
 args = sys.argv[1:]
 if os.environ.get("FAKE_ENTRY_FAIL"):
     sys.stderr.write("noise of the entry" + chr(10) + "Error: " + os.environ["FAKE_ENTRY_FAIL"] + " (traceId: 0)" + chr(10))
     sys.exit(1)
+if os.environ.get("FAKE_ENTRY_CHILD"):
+    # a process the entry starts: it writes its marker after FAKE_ENTRY_CHILD_DELAY seconds and ends. With
+    # FAKE_ENTRY_CHILD_PIPES "inherit" it keeps the output of the entry, with anything else it writes nowhere.
+    # FAKE_ENTRY_CHILD_ORPHAN puts a process in between which ends at once; FAKE_ENTRY_CHILD_ESCAPE makes it start a
+    # session of its own, where the system has sessions.
+    output = None if os.environ.get("FAKE_ENTRY_CHILD_PIPES") == "inherit" else subprocess.DEVNULL
+    command = [sys.executable, "-I", os.environ["FAKE_ENTRY_CHILD_SCRIPT"]] + (["orphan"] if os.environ.get("FAKE_ENTRY_CHILD_ORPHAN") else [])
+    subprocess.Popen(command, stdout=output, stderr=output, start_new_session=bool(os.environ.get("FAKE_ENTRY_CHILD_ESCAPE")))
+if os.environ.get("FAKE_ENTRY_EXIT"):
+    sys.exit(0)
 if os.environ.get("FAKE_ENTRY_SLEEP"):
     time.sleep(float(os.environ["FAKE_ENTRY_SLEEP"]))
 with open(os.environ["FAKE_ENTRY_RECORD"], "w", encoding="utf-8") as handle:
@@ -57,8 +72,28 @@ if served:
 mode = os.environ.get("FAKE_ENTRY_MODE")
 if mode:
     line({"sessionId": session, "event": "bootstrap.app.startup.runtime_config.completed", "context": {"mode": mode, "stage": "resolve_runtime_config"}})
-sys.stdout.write(json.dumps({"sessionId": session, "response": os.environ.get("FAKE_ENTRY_ANSWER", "An answer of the stand-in"), "usage": {}, "projection": {}}) + chr(10))
+answer = {"response": os.environ.get("FAKE_ENTRY_ANSWER", "An answer of the stand-in"), "usage": {}, "projection": {}}
+if os.environ.get("FAKE_ENTRY_SESSION_RAW"):
+    # FAKE_ENTRY_SESSION_RAW is put in place of the identifier as it is written: a number, null, a list; "(absent)" leaves the key out
+    raw = os.environ["FAKE_ENTRY_SESSION_RAW"]
+    document = json.dumps(answer) if raw == "(absent)" else '{"sessionId": ' + raw + ", " + json.dumps(answer)[1:]
+else:
+    document = json.dumps(dict(answer, sessionId=session))
+sys.stdout.write(document + chr(10))
 sys.stderr.write("Built-in bundle skipped (not due)" + chr(10))
+'''
+
+# The process the stand-in starts when asked to: it waits, writes its marker and ends. With the argument "orphan" it starts
+# another copy of itself and ends at once, so that the process of the marker is no child of the entry.
+FAKE_CHILD = '''
+import os, subprocess, sys, time
+
+if len(sys.argv) > 1 and sys.argv[1] == "orphan":
+    subprocess.Popen([sys.executable, "-I", __file__])
+    sys.exit(0)
+time.sleep(float(os.environ.get("FAKE_ENTRY_CHILD_DELAY", "5")))
+with open(os.environ["FAKE_ENTRY_CHILD"], "w", encoding="utf-8") as handle:
+    handle.write("the process the entry started went on")
 '''
 
 
@@ -78,8 +113,9 @@ def write(path, text):
         handle.write(text)
 
 
-def call(*args, env=None, timeout=None):
-    command = [sys.executable, "-I", TOOL] + list(args)
+def call(*args, env=None, timeout=None, flags=()):
+    """The tool run by the interpreter of the test; flags go to the interpreter, as a filter of its warnings."""
+    command = [sys.executable, "-I", *flags, TOOL] + list(args)
     return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env, timeout=timeout)
 
 
@@ -178,7 +214,7 @@ class Selection(unittest.TestCase):
 
 
 class RunFixture:
-    """A folder for the run, a fake entry, a log folder, a session storage and the environment of a plain shell."""
+    """A folder for the run, a fake entry, the process it can start, a log folder, a session storage and the environment of a plain shell."""
 
     def setUp(self):
         self.folder = tempfile.mkdtemp(prefix="hw-headless-run-")
@@ -192,25 +228,71 @@ class RunFixture:
         self.logs = os.path.join(self.folder, "log")
         self.store = os.path.join(self.folder, "db.sqlite")
         self.entry = os.path.join(self.folder, "entry.py")
+        self.child = os.path.join(self.folder, "child.py")
         write(self.entry, FAKE_ENTRY)
+        write(self.child, FAKE_CHILD)
         # the environment of a plain shell: a session of the application that runs the test adds its own variables
         self.env = {name: value for name, value in os.environ.items() if not name.upper().startswith("ZCODE_")}
         self.env.update({"FAKE_ENTRY_RECORD": self.record, "FAKE_ENTRY_LOG_DIR": self.logs,
                          "ZCODE_SESSION_ID": "sess_of_the_calling_session", "ZCODE_DATA_BASE_DIR": self.folder, "ZCODE_OFFICIAL_ENDPOINT_TOKEN": "a-value-of-the-test"})
-        for name in ("FAKE_ENTRY_FAIL", "FAKE_ENTRY_SERVE", "FAKE_ENTRY_MODE", "FAKE_ENTRY_SLEEP", "FAKE_ENTRY_SESSION", "FAKE_ENTRY_ANSWER"):
-            self.env.pop(name, None)
+        for name in list(self.env):
+            if name.startswith("FAKE_ENTRY_") and name not in ("FAKE_ENTRY_RECORD", "FAKE_ENTRY_LOG_DIR"):
+                self.env.pop(name)
         self.chosen = {"currentModelSelection": GLOBAL, "currentModelSelectionByWorkspace": {self.cwd: PLAN}}
 
-    def run_tool(self, *arguments, settings=None, timeout=None, raw=None):
+    def run_tool(self, *arguments, settings=None, timeout=None, raw=None, flags=()):
         write(self.settings, raw if raw is not None else json.dumps(self.chosen if settings is None else settings))
         return call("run", self.entry, "--runtime", sys.executable, "--cwd", self.cwd, "--settings", self.settings,
-                    "--provider-config", self.config, "--log-dir", self.logs, "--session-db", self.store, *arguments, env=self.env, timeout=timeout)
+                    "--provider-config", self.config, "--log-dir", self.logs, "--session-db", self.store, *arguments, env=self.env, timeout=timeout, flags=flags)
+
+    def arguments(self, *arguments):
+        return headless.command_line().parse_args(["run", self.entry, "--runtime", sys.executable, "--cwd", self.cwd, "--settings", self.settings,
+                                             "--provider-config", self.config, "--log-dir", self.logs, "--session-db", self.store, *arguments])
+
+    def run_in_process(self, *arguments):
+        """A run of the tool inside this process, so that its calls can be watched: its result, or the error it ends with."""
+        write(self.settings, json.dumps(self.chosen))
+        with mock.patch.dict(os.environ, self.env):
+            try:
+                return headless.run(self.arguments(*arguments)), None
+            except headless.HeadlessError as error:
+                return None, error
 
     def recorded(self):
         return json.loads(text_of(self.record))
 
     def store_selection(self, selection, session="sess_stored", created=1):
         session_store(self.store, [(session, "runtime/model_selection", created, json.dumps({"modelSelection": selection}))])
+
+    def started(self, **options):
+        """The marker a process the entry starts writes after its delay, with the options of the stand-in for it set."""
+        marker = os.path.join(self.folder, "marker-%d.txt" % len([name for name in os.listdir(self.folder) if name.startswith("marker-")]))
+        self.env.update({"FAKE_ENTRY_CHILD": marker, "FAKE_ENTRY_CHILD_SCRIPT": self.child, "FAKE_ENTRY_CHILD_DELAY": str(DELAY)}, **options)
+        return marker
+
+    def ended_at_the_limit(self, marker, *arguments, flags=WARNINGS):
+        """A run at a limit of one second with a process the entry started; how long the tool took and whether the marker came."""
+        began = time.time()
+        result = self.run_tool("--prompt", "Take your time.", "--timeout", "1", *arguments, timeout=DELAY + 20, flags=flags)
+        took = time.time() - began
+        time.sleep(max(0, began + DELAY + 1.5 - time.time()))
+        return result, took, os.path.exists(marker)
+
+    @contextlib.contextmanager
+    def watched(self, *names):
+        """The calls made through the named functions of the system while the block runs, each as its name, its arguments and its result."""
+        calls, real = [], {name: getattr(headless.kernel32, name) for name in names}
+        for name in names:
+            def noting(*arguments, name=name):
+                result = real[name](*arguments)
+                calls.append((name, arguments, result))
+                return result
+            setattr(headless.kernel32, name, noting)
+        try:
+            yield calls
+        finally:
+            for name in names:
+                setattr(headless.kernel32, name, real[name])
 
 
 class Run(RunFixture, unittest.TestCase):
@@ -461,6 +543,302 @@ class Continued(RunFixture, unittest.TestCase):
         self.assertIn("Served by: not found in the log of the application; the model is not verified", result.stdout)
 
 
+ENDED = ("error: the entry did not end in 1 seconds and was ended with the processes it started. A process that left the tree on purpose may be running still. "
+         "The session it started stays in the storage of the application with its turn not completed, where the application lists it; "
+         "name more seconds with --timeout for a longer prompt.")
+FOLLOWED = ("error: the entry did not end in 1 seconds and was ended with the processes that could be followed from it, since the system gave the run no job "
+            "to hold them. A process that left the tree on purpose, or whose parent has ended, may be running still. "
+            "The session it started stays in the storage of the application with its turn not completed, where the application lists it; "
+            "name more seconds with --timeout for a longer prompt.")
+ONLY_A_JOB = "the job of the system exists only where os.name is nt"
+ONLY_A_SESSION = "a process is made a session of its own only where os.name is not nt"
+NOT_AS_TEXT = "not looked up in the log of the application, since the session is not named as text"
+NOT_ENDED = ("error: the entry did not end in 1 seconds and could not be ended: it may be running still, and so may be the processes it started. "
+             "The session it started stays in the storage of the application, and its turn may go on.")
+
+
+def noting(made):
+    """The class of the library with every process it starts put into the list."""
+    Base = subprocess.Popen
+
+    class Noted(Base):
+        def __init__(self, *arguments, **options):
+            super().__init__(*arguments, **options)
+            made.append(self)
+    return Noted
+
+
+class Tree(RunFixture, unittest.TestCase):
+    """The limit ends the entry with the processes it started, and the tool is back at the limit."""
+
+    def assertEndedAtTheLimit(self, result, took, message=ENDED):
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.stderr.strip(), message)
+        self.assertEqual(result.stdout, "")
+        self.assertLess(took, DELAY - 1, "the tool was held past the limit, by a process the entry started")
+        self.assertFalse(os.path.exists(self.record), "the entry went on after its limit")
+
+    def test_a_process_the_entry_started_is_ended_with_it_and_cannot_keep_its_output_open(self):
+        # found by the review of the published card: the limit ended the entry alone and a process it started went on, and
+        # where that process kept the output of the entry, the tool waited for it
+        for pipes in ("inherit", "detached"):
+            with self.subTest(pipes=pipes):
+                marker = self.started(FAKE_ENTRY_CHILD_PIPES=pipes, FAKE_ENTRY_SLEEP="60")
+                result, took, left = self.ended_at_the_limit(marker)
+                self.assertEndedAtTheLimit(result, took)
+                self.assertFalse(left, "a process the entry started, with its output %s, went on after the limit" % pipes)
+
+    def test_a_process_whose_parent_has_ended_is_ended_too(self):
+        marker = self.started(FAKE_ENTRY_CHILD_PIPES="inherit", FAKE_ENTRY_CHILD_ORPHAN="1", FAKE_ENTRY_SLEEP="60")
+        result, took, left = self.ended_at_the_limit(marker)
+        self.assertEndedAtTheLimit(result, took)
+        self.assertFalse(left, "a process the entry started through a process which ended went on after the limit")
+
+    def test_an_entry_that_ended_and_left_a_process_holding_its_output_does_not_hold_the_tool(self):
+        marker = self.started(FAKE_ENTRY_CHILD_PIPES="inherit", FAKE_ENTRY_EXIT="1")
+        result, took, left = self.ended_at_the_limit(marker)
+        self.assertEndedAtTheLimit(result, took)
+        self.assertFalse(left, "the process the entry left behind went on after the limit")
+
+    @unittest.skipUnless(os.name != THE_SYSTEM, ONLY_A_SESSION)
+    def test_a_process_that_starts_a_session_of_its_own_is_left_and_does_not_hold_the_tool(self):
+        # the limit that is documented: the tree of the entry is its process group, and this process left it on purpose
+        marker = self.started(FAKE_ENTRY_CHILD_PIPES="inherit", FAKE_ENTRY_CHILD_ESCAPE="1", FAKE_ENTRY_SLEEP="60")
+        result, took, left = self.ended_at_the_limit(marker)
+        self.assertEndedAtTheLimit(result, took)
+        self.assertTrue(left, "a process outside the tree of the entry was ended")
+
+    def test_a_refusal_to_end_the_entry_directly_after_its_tree_raises_nothing(self):
+        # the system may refuse the direct call on a process which is ending with its tree already: the run still ends with code 7
+        self.env["FAKE_ENTRY_SLEEP"] = "60"
+        with mock.patch.object(subprocess.Popen, "kill", side_effect=OSError("the process is ending already")):
+            _result, error = self.run_in_process("--prompt", "Take your time.", "--timeout", "1")
+        self.assertEqual(error.code, 7)
+        self.assertFalse(os.path.exists(self.record), "the entry went on after its limit")
+
+    def test_where_the_entry_cannot_be_ended_the_tool_is_back_at_the_limit_and_says_so(self):
+        # found by the review of the card: where the system refused the direct call on the entry and its tree did not end
+        # it either, the tool waited for the entry without a limit and did not come back
+        self.env["FAKE_ENTRY_SLEEP"] = "60"
+        made, waits = [], []
+        real_kill, real_wait = subprocess.Popen.kill, subprocess.Popen.wait
+
+        def refused(self):
+            raise OSError("refused")
+
+        def waiting(self, timeout=None):
+            waits.append(timeout)
+            if timeout is None:
+                time.sleep(60)  # the stand-in of the review: a wait without a limit is not given back
+                return real_wait(self)
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+        not_ending = (mock.patch.object(headless.kernel32, "TerminateJobObject", lambda job, code: 1) if os.name == THE_SYSTEM
+                      else mock.patch.object(headless.os, "killpg", lambda *arguments: None))
+        with not_ending, mock.patch.object(subprocess, "Popen", noting(made)), mock.patch.object(subprocess.Popen, "kill", refused), \
+                mock.patch.object(subprocess.Popen, "wait", waiting), mock.patch.object(headless, "GRACE", 2):
+            began = time.time()
+            _result, error = self.run_in_process("--prompt", "Take your time.", "--timeout", "1")
+            took = time.time() - began
+        for process in made:  # the entry is running still, since nothing could end it: it is ended here
+            real_kill(process)
+            real_wait(process)
+        self.assertEqual(error.code, 9)
+        self.assertEqual(str(error), NOT_ENDED[len("error: "):])
+        self.assertTrue(waits and all(limit is not None and limit <= 2 for limit in waits), "the entry was waited for without a limit: %s" % waits)
+        self.assertLess(took, 2, "the tool was not back at its limit: the readers of the output are not waited for where the entry was not ended")
+        self.assertFalse(os.path.exists(self.record), "the entry was not running on, as the stand-in says")
+
+    def test_the_output_of_the_entry_is_closed_after_the_limit(self):
+        # found by the review of the card: the pipes of the entry were left open where the limit ended the run
+        self.env["FAKE_ENTRY_SLEEP"] = "60"
+        made = []
+        with mock.patch.object(subprocess, "Popen", noting(made)):
+            _result, error = self.run_in_process("--prompt", "Take your time.", "--timeout", "1")
+        self.assertEqual(error.code, 7)
+        (process,) = made
+        self.assertTrue(process.stdout.closed and process.stderr.closed, "the output of the entry was left open")
+
+
+@unittest.skipUnless(os.name == THE_SYSTEM, ONLY_A_JOB)
+class Job(RunFixture, unittest.TestCase):
+    """Where the system has jobs, the entry is put into one at its start."""
+
+    @contextlib.contextmanager
+    def noJob(self):
+        """While the block runs, the system gives no job — the call which puts a process into one answers no — and what is made and let go is recorded."""
+        with self.watched("CreateJobObjectW", "OpenProcess", "AssignProcessToJobObject", "TerminateJobObject", "CloseHandle") as calls:
+            real, headless.kernel32.AssignProcessToJobObject = headless.kernel32.AssignProcessToJobObject, lambda job, process: 0
+            try:
+                yield calls
+            finally:
+                headless.kernel32.AssignProcessToJobObject = real
+
+    def test_the_entry_is_put_into_a_job_at_its_start_and_every_handle_is_let_go_after_the_run(self):
+        for outcome in ("in time", "at the limit"):
+            with self.subTest(outcome=outcome):
+                self.env.pop("FAKE_ENTRY_SLEEP", None)
+                if outcome == "at the limit":
+                    self.env["FAKE_ENTRY_SLEEP"] = "60"
+                with self.watched("CreateJobObjectW", "OpenProcess", "AssignProcessToJobObject", "TerminateJobObject", "CloseHandle") as calls:
+                    began = time.time()
+                    result, error = self.run_in_process("--prompt", "Take your time.", "--timeout", "1")
+                    took = time.time() - began
+                job, opened = calls[0][2], calls[1][2]
+                self.assertEqual([name for name, _arguments, _result in calls],
+                                 ["CreateJobObjectW", "OpenProcess", "AssignProcessToJobObject", "CloseHandle"] + (["TerminateJobObject"] if error else []) + ["CloseHandle"])
+                self.assertEqual(calls[1][1][0], headless.PROCESS_TERMINATE | headless.PROCESS_SET_QUOTA)
+                self.assertEqual(calls[2][1], (job, opened), "the entry was not put into the job which was made for it")
+                self.assertEqual([call[1] for call in calls if call[0] == "CloseHandle"], [(opened,), (job,)], "a handle was not let go, or the job was let go first")
+                if error:
+                    self.assertEqual((error.code, calls[4][1]), (7, (job, 1)))
+                    self.assertLess(took, DELAY - 1, "the tool was held past the limit, by a process the entry started")
+                else:
+                    self.assertIn("An answer of the stand-in", result["response"])
+
+    def test_where_the_system_makes_no_job_or_opens_no_process_the_run_goes_on_and_nothing_is_kept(self):
+        for refused in ("CreateJobObjectW", "OpenProcess"):
+            with self.subTest(refused=refused):
+                self.env["FAKE_ENTRY_SLEEP"] = "60"
+                with self.watched("CreateJobObjectW", "OpenProcess", "CloseHandle") as calls:
+                    setattr(headless.kernel32, refused, lambda *arguments: None)
+                    _result, error = self.run_in_process("--prompt", "Take your time.", "--timeout", "1")
+                self.assertEqual(error.code, 7)
+                made = [call[2] for call in calls if call[0] == "CreateJobObjectW"]
+                self.assertEqual([call[1] for call in calls if call[0] == "CloseHandle"], [(made[0],)] if made else [], "a job which was made was not let go")
+
+    def test_where_the_system_gives_no_job_the_tree_is_followed_from_the_entry_and_the_message_says_so(self):
+        marker = self.started(FAKE_ENTRY_CHILD_PIPES="inherit", FAKE_ENTRY_SLEEP="60")
+        with self.noJob() as calls:
+            began = time.time()
+            _result, error = self.run_in_process("--prompt", "Take your time.", "--timeout", "1")
+            took = time.time() - began
+        self.assertEqual(error.code, 7)
+        self.assertEqual(str(error), FOLLOWED[len("error: "):])
+        self.assertLess(took, DELAY - 1, "the tool was held past the limit, by a process the entry started")
+        time.sleep(max(0, began + DELAY + 1.5 - time.time()))
+        self.assertFalse(os.path.exists(marker), "a process the entry started went on after the limit")
+        self.assertEqual([name for name, _arguments, _result in calls], ["CreateJobObjectW", "OpenProcess", "CloseHandle", "CloseHandle"], "the job was not let go")
+
+    def test_where_the_system_gives_no_job_a_process_whose_parent_has_ended_is_left(self):
+        # the limit of following the tree from the entry, which the message names
+        marker = self.started(FAKE_ENTRY_CHILD_PIPES="inherit", FAKE_ENTRY_CHILD_ORPHAN="1", FAKE_ENTRY_SLEEP="60")
+        with self.noJob():
+            began = time.time()
+            _result, error = self.run_in_process("--prompt", "Take your time.", "--timeout", "1")
+            took = time.time() - began
+        self.assertEqual(error.code, 7)
+        self.assertLess(took, DELAY - 1, "the tool was held by the output of the process which was left")
+        time.sleep(max(0, began + DELAY + 1.5 - time.time()))
+        self.assertTrue(os.path.exists(marker), "a process whose parent had ended was reached by following the tree from the entry")
+
+    def test_where_the_tree_cannot_be_followed_the_entry_itself_is_still_ended(self):
+        self.env["FAKE_ENTRY_SLEEP"] = "60"
+        with self.noJob(), mock.patch.object(headless.subprocess, "run", side_effect=OSError("the program of the system is not there")):
+            _result, error = self.run_in_process("--prompt", "Take your time.", "--timeout", "1")
+        self.assertEqual(error.code, 7)
+        self.assertFalse(os.path.exists(self.record), "the entry went on after its limit")
+
+
+@unittest.skipUnless(os.name != THE_SYSTEM, ONLY_A_SESSION)
+class Group(RunFixture, unittest.TestCase):
+    """Where the system has sessions, the entry starts one of its own and its process group is ended."""
+
+    def test_where_the_group_cannot_be_ended_the_entry_itself_is_still_ended(self):
+        self.env["FAKE_ENTRY_SLEEP"] = "60"
+
+        def refused(*arguments):
+            raise PermissionError("a process in the group cannot be ended")
+        with mock.patch.object(headless.os, "killpg", refused):
+            _result, error = self.run_in_process("--prompt", "Take your time.", "--timeout", "1")
+        self.assertEqual(error.code, 7)
+        self.assertFalse(os.path.exists(self.record), "the entry went on after its limit")
+
+
+class Identifier(RunFixture, unittest.TestCase):
+    """The identifier of the session is read from the document the entry prints, and is looked at for what it is."""
+
+    def test_an_identifier_that_is_not_text_is_named_and_nothing_is_verified_by_it(self):
+        # found by the review of the published card: a number in place of the identifier stopped the tool
+        long_list = ["sess_fake"] * 12
+        for raw, named in (("42", "a number, 42"), ("4.5", "a number, 4.5"), ("null", "null"), ("[]", "a list, []"), ("true", "a boolean, true"), ("{}", "an object, {}"),
+                           ('["sess_fake"]', 'a list, ["sess_fake"]'), (json.dumps(long_list), "a list, " + json.dumps(long_list)[:80])):
+            with self.subTest(raw=raw):
+                self.env["FAKE_ENTRY_SESSION_RAW"] = raw
+                result = self.run_tool("--prompt", "Which session is this?")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn('Selection: account:plan-of-the-test/model-a, options: {"reasoningLevel": "high"} (the workspace)', result.stdout)
+                self.assertIn("Session:   (not named by the entry as text: sessionId is %s)" % named, result.stdout)
+                self.assertIn("Served by: %s; the model is not verified" % NOT_AS_TEXT, result.stdout)
+                self.assertIn("Permission: asked plan; %s, so the mode is not verified. The shell and the writing tools are removed" % NOT_AS_TEXT, result.stdout)
+                self.assertIn("An answer of the stand-in", result.stdout)
+                document = json.loads(self.run_tool("--prompt", "Which session is this?", "--json").stdout)
+                self.assertEqual((document["sessionId"], document["invalidSessionId"], document["served"]), (None, named, None))
+                self.assertEqual(document["permission"], {"asked": "plan", "recorded": None})
+
+    def test_with_a_log_of_the_day_an_identifier_that_is_not_text_stops_nothing(self):
+        # the case of the review: a log of the day exists, also with the same number as the identifier of one of its records
+        served = {"querySource": "main_turn", "providerId": "account:other", "modelId": "model-x"}
+        log_line(42, "model.request.completed", served, self.logs)
+        log_line("sess_fake", "model.request.completed", served, self.logs)
+        for raw, named in (("42", "a number, 42"), ("null", "null"), ("[]", "a list, []")):
+            with self.subTest(raw=raw):
+                self.env["FAKE_ENTRY_SESSION_RAW"] = raw
+                result = self.run_tool("--prompt", "Which model answers?")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn("Session:   (not named by the entry as text: sessionId is %s)" % named, result.stdout)
+                self.assertIn("Served by: %s; the model is not verified" % NOT_AS_TEXT, result.stdout)
+                self.assertNotIn("account:other", result.stdout)
+
+    def test_nothing_is_looked_up_by_an_identifier_that_is_not_text(self):
+        self.store_selection(GLOBAL)
+        log_line("sess_fake", "model.request.completed", {"querySource": "main_turn", "providerId": "account:other", "modelId": "model-x"}, self.logs)
+        self.env["FAKE_ENTRY_SESSION_RAW"] = "42"
+        looked = []
+        for name in ("from_log", "stored_selection"):
+            real = getattr(headless, name)
+
+            def noting(*arguments, name=name, real=real):
+                looked.append((name, arguments[1]))
+                return real(*arguments)
+            patcher = mock.patch.object(headless, name, noting)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for arguments in (("--prompt", "x"), ("--prompt", "x", "--continue"), ("--prompt", "x", "--resume", "sess_stored")):
+            with self.subTest(arguments=arguments):
+                _result, error = self.run_in_process(*arguments)
+                self.assertIsNone(error, error)
+        # the one lookup is made by the text the caller gave with --resume, before the entry runs
+        self.assertEqual(looked, [("stored_selection", "sess_stored")])
+
+    def test_a_continued_run_names_what_the_entry_printed_and_exposes_no_selection_by_it(self):
+        self.env["FAKE_ENTRY_SESSION_RAW"] = "42"
+        result = self.run_tool("--prompt", "Go on.", "--continue")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Selection: not exposed (the session is not named as text: sessionId is a number, 42); whether the session kept its selection is not known from the storage", result.stdout)
+        self.assertIn('Current:   account:plan-of-the-test/model-a, options: {"reasoningLevel": "high"} (the workspace); the stored selection is not exposed, so a difference is not known', result.stdout)
+        self.store_selection(GLOBAL)
+        result = self.run_tool("--prompt", "Go on.", "--resume", "sess_stored")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Selection: account:plan-of-the-test/model-b, options: {"reasoningLevel": "max"} (stored in the session named with --resume; '
+                      "the entry named the session as a number, 42)", result.stdout)
+        document = json.loads(self.run_tool("--prompt", "Go on.", "--resume", "sess_stored", "--json").stdout)
+        self.assertEqual((document["selection"], document["invalidSessionId"], document["served"]), (GLOBAL, "a number, 42", None))
+
+    def test_nothing_printed_in_place_of_the_identifier_is_not_named_as_a_response(self):
+        for raw in ("(absent)", '""'):
+            with self.subTest(raw=raw):
+                self.env["FAKE_ENTRY_SESSION_RAW"] = raw
+                result = self.run_tool("--prompt", "Which session is this?")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Session:   (not named by the entry)", result.stdout)
+                self.assertIn("Served by: not found in the log of the application; the model is not verified", result.stdout)
+                document = json.loads(self.run_tool("--prompt", "Which session is this?", "--json").stdout)
+                self.assertEqual((document["sessionId"], document["invalidSessionId"]), (None, None))
+
+
 class Storage(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.mkdtemp(prefix="hw-headless-store-")
@@ -533,14 +911,28 @@ class Limits(RunFixture, unittest.TestCase):
     def test_a_slow_entry_is_ended_by_the_timeout_with_code_7(self):
         self.env["FAKE_ENTRY_SLEEP"] = "20"
         began = time.time()
-        result = self.run_tool("--prompt", "Take your time.", "--timeout", "1")
+        result = self.run_tool("--prompt", "Take your time.", "--timeout", "1", timeout=DELAY + 20)
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertLess(time.time() - began, 10, "the entry was not ended at its limit")
-        self.assertIn("error: the entry did not end in 1 seconds and was ended. The session it started stays in the storage of the application with its turn not completed, "
-                      "where the application lists it; name more seconds with --timeout for a longer prompt.", result.stderr)
+        self.assertEqual(result.stderr.strip(), ENDED)
         self.assertEqual(result.stdout, "")
         time.sleep(0.5)
         self.assertFalse(os.path.exists(self.record), "the entry went on after its limit")
+
+    def test_a_message_about_a_wrong_argument_outside_ascii_is_written_in_utf8_into_a_pipe_and_into_a_file(self):
+        # found by the review of the published card: the message of the parser came before the streams were set to UTF-8,
+        # so under an interpreter started isolated, where the locale is not UTF-8, it came out in the encoding of the locale
+        for value in ("ошибка", "≤", "5秒"):
+            with self.subTest(value=value):
+                command = [sys.executable, "-I", TOOL, "run", "entry", "--cwd", ".", "--prompt", "x", "--timeout", value]
+                done = subprocess.run(command, capture_output=True, env=self.env, timeout=60)
+                self.assertEqual(done.returncode, 4, done.stderr)
+                self.assertIn(("invalid int value: '%s'" % value).encode("utf-8"), done.stderr)
+                into = os.path.join(self.folder, "err.txt")
+                with open(into, "wb") as handle:
+                    done = subprocess.run(command, stdout=handle, stderr=handle, env=self.env, timeout=60)
+                self.assertEqual(done.returncode, 4)
+                self.assertIn(value.encode("utf-8"), bytes_of(into))
 
     def test_a_timeout_that_is_not_a_number_of_seconds_over_zero_is_refused_before_the_entry_starts(self):
         messages = {}

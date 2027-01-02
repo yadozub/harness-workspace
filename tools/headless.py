@@ -21,7 +21,11 @@ since a provider or a model was chosen at random. A continued session keeps the 
 stored in it: that selection is read from the session storage of the application, the
 current selection is named next to it and a difference is reported. No model is switched,
 since the entry takes none as an argument; a continued session served by another model
-than the one stored in it ends with code 5.
+than the one stored in it ends with code 5. The session is known to the tool by the
+identifier in the document the entry prints. When that is not a text with something in
+it — a number, null, a list — the report names what was printed, nothing is looked up by
+it in the log or in the session storage, and the model, the mode and the stored selection
+stay unverified.
 
 The shell and the writing tools are removed unless ``--allow-tools`` is given, and a mode
 is always given to the entry, ``plan`` unless ``--mode`` says otherwise: as shipped the
@@ -32,12 +36,23 @@ session with, prints both, and ends with code 8 when they differ; when the log h
 record of it, the run says that the mode is not verified. The removal of the writing tools
 is what keeps a run read-only: a mode alone does not.
 
-``--timeout`` is the limit of the entry. When it is over, the tool ends the entry and
-exits with code 7; the session the entry started stays in the storage of the application,
-with its turn not completed. A limit set by the launcher of this tool is another limit:
-when it ends the tool first, the entry is not ended with it (it was observed to run its
-turn to the end), and no report and no exit code of the tool comes out. The limit of the
-launcher is made the longer one.
+``--timeout`` is the limit of the entry. When it is over, the tool ends the entry with the
+processes it started and exits with code 7; the session the entry started stays in the
+storage of the application, with its turn not completed. The tool is back at the limit, or
+a few seconds past it: the entry is waited for no longer than a grace of ten seconds, and
+where it has not ended by then, since the system refused to end it, the run exits with code
+9 and the entry may be running still. The entry is ended with its tree:
+where ``os.name`` is ``nt`` it is put into a job of the system at its start and the job is
+ended — where the system gives no job, the tree is followed from the entry, which misses a
+process whose parent has ended — and elsewhere it starts a session of its own and its
+process group is ended. A process that leaves the tree on purpose, one that starts a
+session of its own or one that a service of the system starts for the entry, is not ended.
+To the tool the entry has ended when its output is closed as well: an entry that ended but
+left a process holding its output open is treated as not ended, and that process is ended
+at the limit. A limit set by the launcher of this tool is another limit: when it ends the
+tool first, the entry is not ended with it (it was observed to run its turn to the end),
+and no report and no exit code of the tool comes out. The limit of the launcher is made
+the longer one.
 
 The entry is run with ``node`` from PATH, or with the program ``--runtime`` names. The
 variables the application injects into a session are not passed on, so the run answers as
@@ -45,7 +60,8 @@ it would from another process. Nothing of the configuration or of the credential
 application is written, and no value of them is printed: the settings and the provider
 configuration are read for the selection alone, and the session storage for the selection
 a continued session stores, opened for reading alone. Into a pipe or a file the tool
-writes UTF-8, whatever the locale of the system; into a terminal, the encoding of the terminal.
+writes UTF-8, whatever the locale of the system, a message about a wrong argument included;
+into a terminal, the encoding of the terminal.
 
 Exit codes:
     0  done
@@ -57,13 +73,15 @@ Exit codes:
     5  a new session was served by another provider or model than the selection, or a
        continued session by another model than the one stored in it
     6  the entry itself failed; its message is printed as it is
-    7  the entry did not end in the seconds of --timeout and was ended
+    7  the entry did not end in the seconds of --timeout and was ended with the processes it started
     8  the mode the application configured the session with is not the mode given
+    9  the limit is over and the entry could not be ended: it may be running still
 """
 
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -74,6 +92,25 @@ try:
 except ImportError:  # a build of the interpreter without the module
     sqlite3 = None
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+    PROCESS_TERMINATE = 0x0001
+    PROCESS_SET_QUOTA = 0x0100
+
 EXIT_UNREADABLE = 2
 EXIT_NO_SELECTION = 3
 EXIT_BAD_INPUT = 4
@@ -81,6 +118,9 @@ EXIT_OTHER_MODEL = 5
 EXIT_ENTRY_FAILED = 6
 EXIT_TIMED_OUT = 7
 EXIT_OTHER_PERMISSION = 8
+EXIT_NOT_ENDED = 9
+GRACE = 10  # seconds past the limit for ending the entry, as far as the system lets it be ended
+QUIET = 1  # seconds given to the threads which read the output of the entry to reach its end once the entry has ended
 
 HOME = os.path.expanduser("~")
 DEFAULT_SETTINGS = os.path.join(HOME, ".zcode", "v2", "setting.json")
@@ -99,6 +139,9 @@ TOOLS = {"removed": "the shell and the writing tools are removed, also for a sub
          "kept": "the shell and the writing tools are kept, also for a subagent (--allow-tools): nothing here keeps the run read-only"}
 IN_THAT_MODE = {"removed": "The shell and the writing tools were removed, so the run stayed read-only in that mode.",
                 "kept": "The shell and the writing tools were kept (--allow-tools), so the session, and a subagent it started, could act in that mode."}
+ENDED_WITH = {False: ("with the processes it started", "A process that left the tree on purpose may be running still."),
+              True: ("with the processes that could be followed from it, since the system gave the run no job to hold them",
+                     "A process that left the tree on purpose, or whose parent has ended, may be running still.")}
 
 
 class Parser(argparse.ArgumentParser):
@@ -272,6 +315,131 @@ def parse_answer(stdout):
     return (document, document.get("response", "")) if isinstance(document, dict) else ({}, stdout.strip())
 
 
+KINDS = {type(None): "null", bool: "a boolean", int: "a number", float: "a number", list: "a list", dict: "an object"}
+
+
+def session_of(document):
+    """The identifier of the session as the entry names it, and what the entry printed in its place when that is not a text
+    with something in it. Nothing printed, or an empty text, names no session and nothing is named; anything else is."""
+    value = document.get("sessionId")
+    if isinstance(value, str) and value:
+        return value, None
+    if "sessionId" not in document or value == "":
+        return None, None
+    return None, KINDS.get(type(value), "a value of another kind") + ("" if value is None else ", " + json.dumps(value)[:80])
+
+
+def job_of(pid):
+    """A job of the system with the process of the entry in it, or None when the system gives none: the run then follows
+    the tree from the entry at its end. Every handle made on the way is closed but the one of the job.
+
+    The entry is asked for by its identifier, which is its own as long as it is not waited for; the handle the library
+    keeps for it is not a documented interface. The job is given no limit: see the class which holds it."""
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    process = kernel32.OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA, False, pid)
+    if not process:
+        kernel32.CloseHandle(job)
+        return None
+    try:
+        given = kernel32.AssignProcessToJobObject(job, process)
+    finally:
+        kernel32.CloseHandle(process)
+    if not given:
+        kernel32.CloseHandle(job)
+        return None
+    return job
+
+
+def follow(pid, seconds):
+    """End the entry and the processes that can be followed from it, with the program of the system that ends a tree by
+    its root; it reaches no process whose parent has ended. The program is given the seconds which remain of the grace.
+    Nothing is raised: the entry is ended by the caller."""
+    try:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=subprocess.CREATE_NO_WINDOW, timeout=seconds)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def remaining(deadline):
+    """The seconds which remain until a deadline of the monotonic clock, never less than zero."""
+    return max(0.0, deadline - time.monotonic())
+
+
+class Tree:
+    """The entry with the processes it starts, held together from its start so that they are ended as one at the limit.
+
+    Where ``os.name`` is ``nt`` the entry is put into a job of the system: what it starts joins the job, also a process
+    whose parent has ended, and ending the job ends them all. The job is given no limit, so that a launcher which ends
+    the tool does not end the entry with it, as before. Where the system gives no job, the tree is followed from the
+    entry at the end. Elsewhere the entry starts a session of its own, and its process group is ended.
+    """
+
+    def __init__(self, process):
+        self.process = process
+        self.job = job_of(process.pid) if os.name == "nt" else None
+
+    def followed(self):
+        """Whether the processes of the entry can only be followed from it at the end, since the system gives no job."""
+        return os.name == "nt" and self.job is None
+
+    def end(self, deadline):
+        """End the entry and the processes it started, and wait for the entry until the deadline; say whether it has ended.
+
+        The tree is ended before the entry is waited for, so its identifier cannot have been given to another process
+        meanwhile and nothing outside the tree is ended. What the system refuses raises nothing here: the entry itself
+        is asked for after the tree in every case, and the wait for it is bounded, so that the tool comes back at its
+        limit also where the entry cannot be ended — the caller is told, and nothing is assumed.
+        """
+        if os.name == "nt":
+            if self.job is not None:
+                kernel32.TerminateJobObject(self.job, 1)
+            else:
+                follow(self.process.pid, remaining(deadline))
+        else:
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except OSError:
+                pass  # the group is gone, or a process in it cannot be ended: the entry itself is asked for below
+        try:
+            self.process.kill()
+        except OSError:
+            pass  # ended with its tree already, or refused: the wait below tells which
+        try:
+            self.process.wait(timeout=remaining(deadline))
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+
+    def release(self):
+        """Let go of the job once the run is over; the processes left in it are left as they are."""
+        if self.job is not None:
+            kernel32.CloseHandle(self.job)
+            self.job = None
+
+
+def let_go(process, deadline):
+    """Close what the tool holds of the output of the entry once its tree was ended, as far as that can be done without
+    waiting for a process which is running still.
+
+    Where ``os.name`` is ``nt`` the output is read by threads of the library, which close it when they reach its end:
+    they are given a moment for that, a second at most and never more than the grace leaves, and a thread still
+    reading then — a process outside the tree holds the output — is left to end with the tool, since closing under it
+    would wait for that process; where the entry itself was not ended they are not waited for at all. Elsewhere no
+    thread reads the output, and the pipes are closed at once, whatever holds them.
+    """
+    if os.name != "nt":
+        for pipe in (process.stdout, process.stderr):
+            pipe.close()
+    elif process.returncode is not None:
+        try:
+            process.communicate(timeout=min(remaining(deadline), QUIET))
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def current_selection(cwd, args):
     """The selection a new session would get now; for a continued session its absence is reported and stops nothing."""
     try:
@@ -299,18 +467,35 @@ def run(args):
         command += ["--disallowed-tools", REMOVED_TOOLS]
     started = time.strftime("%Y-%m-%d")
     try:
-        done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", env=clean_environment(), cwd=cwd, timeout=args.timeout)
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                   env=clean_environment(), cwd=cwd, start_new_session=os.name != "nt")
     except OSError as error:
         raise HeadlessError(EXIT_ENTRY_FAILED, "the entry cannot be started: %s" % (error.strerror or error))
+    tree = Tree(process)
+    try:
+        # the output is not read on after the limit: a process outside the tree may hold it, and the tool would wait for that process
+        out, err = process.communicate(timeout=args.timeout)
     except subprocess.TimeoutExpired:
-        raise HeadlessError(EXIT_TIMED_OUT, "the entry did not end in %d seconds and was ended. The session it started stays in the storage of the application with its turn not completed, "
-                                             "where the application lists it; name more seconds with --timeout for a longer prompt." % args.timeout)
-    noise = [line for line in done.stderr.splitlines() if line.strip()]
-    if done.returncode != 0:
+        # the grace is one budget for ending the entry and for letting go of its output: the tool is back at the limit, or a
+        # few seconds past it where the system refuses, and never waits without an end
+        deadline = time.monotonic() + GRACE
+        ended = tree.end(deadline)
+        let_go(process, deadline)
+        if not ended:
+            raise HeadlessError(EXIT_NOT_ENDED, "the entry did not end in %d seconds and could not be ended: it may be running still, and so may be the "
+                                                 "processes it started. The session it started stays in the storage of the application, and its turn may go on." % args.timeout)
+        how, left = ENDED_WITH[tree.followed()]
+        raise HeadlessError(EXIT_TIMED_OUT, "the entry did not end in %d seconds and was ended %s. %s The session it started stays in the storage of the application "
+                                             "with its turn not completed, where the application lists it; name more seconds with --timeout for a longer prompt."
+                                             % (args.timeout, how, left))
+    finally:
+        tree.release()
+    noise = [line for line in err.splitlines() if line.strip()]
+    if process.returncode != 0:
         message = next((line for line in reversed(noise) if line.startswith("Error")), noise[-1] if noise else "(no message)")
-        raise HeadlessError(EXIT_ENTRY_FAILED, "the entry ended with code %d: %s" % (done.returncode, message[:600]))
-    document, response = parse_answer(done.stdout)
-    session_id = document.get("sessionId")
+        raise HeadlessError(EXIT_ENTRY_FAILED, "the entry ended with code %d: %s" % (process.returncode, message[:600]))
+    document, response = parse_answer(out)
+    session_id, invalid = session_of(document)
     days = (started, time.strftime("%Y-%m-%d"))
     served = mode = None
     if session_id:
@@ -333,7 +518,7 @@ def run(args):
         raise HeadlessError(problems[0][0], "\n".join(message for _code, message in problems))
     return {"selection": stored if continued else chosen, "source": STORED if continued else SOURCES[source],
             "stored": exposed if continued else None, "current": current, "currentSource": current_source,
-            "sessionId": session_id, "served": served, "response": response, "noise": noise,
+            "sessionId": session_id, "invalidSessionId": invalid, "served": served, "response": response, "noise": noise,
             "permission": {"asked": args.mode, "recorded": mode}, "writingTools": tools, "timeoutSeconds": args.timeout}
 
 
@@ -346,10 +531,13 @@ def report(result, as_json):
     tools = result["writingTools"]
     continued = result["source"] == STORED
     stored = result["selection"] if continued else None
+    invalid = result["invalidSessionId"]
+    unnamed = "the session is not named as text: sessionId is %s" % invalid if invalid else "the entry named no session"
     if result["selection"]:
-        print("Selection: %s (%s)" % (shown(result["selection"]), result["source"]))
+        print("Selection: %s (%s)" % (shown(result["selection"]), "stored in the session named with --resume; the entry named the session as %s" % invalid
+                                      if continued and invalid else result["source"]))
     else:
-        print("Selection: not exposed (%s); whether the session kept its selection is not known from the storage" % (result["stored"] or "the entry named no session"))
+        print("Selection: not exposed (%s); whether the session kept its selection is not known from the storage" % (result["stored"] or unnamed))
     if continued:
         if not result["current"]:
             print("Current:   %s" % result["currentSource"])
@@ -359,10 +547,11 @@ def report(result, as_json):
             same = same_selection(result["current"], stored)
             print("Current:   %s (%s)%s" % (shown(result["current"]), result["currentSource"], ", the same as the stored one" if same else
                                             "; it differs from the stored one, and the session keeps its own: the entry takes no model"))
-    print("Session:   %s" % (result["sessionId"] or "(not named by the entry)"))
+    print("Session:   %s" % (result["sessionId"] or "(not named by the entry%s)" % (" as text: sessionId is %s" % invalid if invalid else "")))
     served = result["served"]
     if not served:
-        print("Served by: not found in the log of the application; the model is not verified")
+        print("Served by: %s; the model is not verified" % ("not looked up in the log of the application, since the session is not named as text" if invalid
+                                                           else "not found in the log of the application"))
     elif not continued or not stored:
         print("Served by: %s/%s" % (served["providerId"], served["modelId"]))
     else:
@@ -371,14 +560,17 @@ def report(result, as_json):
     if recorded:
         print("Permission: asked %s; recorded %s, the mode the application configured the session with" % (asked, recorded))
     else:
-        print("Permission: asked %s; not recorded in the log of the application, so the mode is not verified. %s" % (asked, TOOLS[tools][0].upper() + TOOLS[tools][1:]))
+        print("Permission: asked %s; %s, so the mode is not verified. %s" % (
+            asked, "not looked up in the log of the application, since the session is not named as text" if invalid else "not recorded in the log of the application",
+            TOOLS[tools][0].upper() + TOOLS[tools][1:]))
     print("Tools:     %s" % TOOLS[tools])
     print("Limit:     %d seconds for the entry" % result["timeoutSeconds"])
     print("Answer:")
     print(result["response"])
 
 
-def main(argv=None):
+def command_line():
+    """The command line of the tool."""
     parser = Parser(description="Name the model a headless handoff into harness A gets, and run one.")
     commands = parser.add_subparsers(dest="command", required=True)
     naming = commands.add_parser("select", help="name the model a new headless session in the folder gets")
@@ -404,7 +596,11 @@ def main(argv=None):
     running.add_argument("--session-db", default=DEFAULT_SESSION_DB, help="the session storage of the application, read for the selection of a resumed session")
     running.add_argument("--timeout", type=int, default=900, help="seconds the entry may take, more than zero (default: 900)")
     running.add_argument("--json", action="store_true", help="print one JSON document")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    # before the arguments are read: a message about a wrong argument follows the encoding rule like any other output
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(errors="replace")
@@ -412,6 +608,7 @@ def main(argv=None):
                 stream.reconfigure(encoding="utf-8")
         except Exception:
             pass
+    args = command_line().parse_args(argv)
     try:
         if args.command == "select":
             chosen, source = select(args.cwd, args.settings, args.provider_config)
