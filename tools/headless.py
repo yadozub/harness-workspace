@@ -22,10 +22,10 @@ stored in it: that selection is read from the session storage of the application
 current selection is named next to it and a difference is reported. No model is switched,
 since the entry takes none as an argument; a continued session served by another model
 than the one stored in it ends with code 5. The session is known to the tool by the
-identifier in the document the entry prints. When that is not a text with something in
-it — a number, null, a list — the report names what was printed, nothing is looked up by
-it in the log or in the session storage, and the model, the mode and the stored selection
-stay unverified.
+identifier in the document the entry prints. When that is not usable text — a number,
+null, a list or a lone surrogate — the report names what was printed, nothing is looked
+up by it in the log or in the session storage, and the model, the mode and the stored
+selection stay unverified.
 
 The shell and the writing tools are removed unless ``--allow-tools`` is given, and a mode
 is always given to the entry, ``plan`` unless ``--mode`` says otherwise: as shipped the
@@ -69,7 +69,7 @@ Exit codes:
        or a file does not hold JSON
     3  no selection: the application holds none for the workspace, none globally and no
        configured default — a selection is required
-    4  a wrong argument, or a timeout that is not a number of seconds greater than zero
+    4  a wrong argument, or a timeout outside the supported range of seconds
     5  a new session was served by another provider or model than the selection, or a
        continued session by another model than the one stored in it
     6  the entry itself failed; its message is printed as it is
@@ -119,6 +119,7 @@ EXIT_ENTRY_FAILED = 6
 EXIT_TIMED_OUT = 7
 EXIT_OTHER_PERMISSION = 8
 EXIT_NOT_ENDED = 9
+MAX_TIMEOUT = 2147483  # greatest delay accepted by both platform clocks on the observed systems
 GRACE = 10  # seconds past the limit for ending the entry, as far as the system lets it be ended
 QUIET = 1  # seconds given to the threads which read the output of the entry to reach its end once the entry has ended
 
@@ -247,7 +248,7 @@ def stored_selection(session_db, session_id):
         return None, "the session storage of the application cannot be opened"
     try:
         row = connection.execute("select data from session_entry where session_id = ? and type = ? order by time_created desc limit 1", (session_id, STORED_ENTRY)).fetchone()
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeEncodeError):
         return None, "the session storage of the application cannot be read"
     finally:
         connection.close()
@@ -319,10 +320,14 @@ KINDS = {type(None): "null", bool: "a boolean", int: "a number", float: "a numbe
 
 
 def session_of(document):
-    """The identifier of the session as the entry names it, and what the entry printed in its place when that is not a text
-    with something in it. Nothing printed, or an empty text, names no session and nothing is named; anything else is."""
+    """The identifier of the session as the entry names it, and what the entry printed in its place when that is not usable text.
+    Nothing printed, or an empty text, names no session and nothing is named; anything else is."""
     value = document.get("sessionId")
     if isinstance(value, str) and value:
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return None, "text with a lone surrogate, " + json.dumps(value)[:80]
         return value, None
     if "sessionId" not in document or value == "":
         return None, None
@@ -455,6 +460,13 @@ def run(args):
     continued = resumed or latest
     if args.timeout <= 0:
         raise HeadlessError(EXIT_BAD_INPUT, "--timeout is %d: name a number of seconds greater than zero" % args.timeout)
+    if args.timeout > MAX_TIMEOUT:
+        raise HeadlessError(EXIT_BAD_INPUT, "--timeout is %d: name no more than %d seconds, the greatest delay the platform clock accepts" % (args.timeout, MAX_TIMEOUT))
+    if resumed:
+        try:
+            args.resume.encode("utf-8")
+        except UnicodeEncodeError:
+            raise HeadlessError(EXIT_BAD_INPUT, "--resume must be usable UTF-8")
     chosen = source = None
     if not continued:
         chosen, source = select(cwd, args.settings, args.provider_config)
@@ -471,6 +483,8 @@ def run(args):
                                    env=clean_environment(), cwd=cwd, start_new_session=os.name != "nt")
     except OSError as error:
         raise HeadlessError(EXIT_ENTRY_FAILED, "the entry cannot be started: %s" % (error.strerror or error))
+    except UnicodeEncodeError:
+        raise HeadlessError(EXIT_BAD_INPUT, "the command line must be usable UTF-8")
     tree = Tree(process)
     try:
         # the output is not read on after the limit: a process outside the tree may hold it, and the tool would wait for that process
@@ -603,9 +617,9 @@ def main(argv=None):
     # before the arguments are read: a message about a wrong argument follows the encoding rule like any other output
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(errors="replace")
             if not stream.isatty():
                 stream.reconfigure(encoding="utf-8")
+            stream.reconfigure(errors="replace")
         except Exception:
             pass
     args = command_line().parse_args(argv)

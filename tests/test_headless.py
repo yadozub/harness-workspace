@@ -73,6 +73,8 @@ mode = os.environ.get("FAKE_ENTRY_MODE")
 if mode:
     line({"sessionId": session, "event": "bootstrap.app.startup.runtime_config.completed", "context": {"mode": mode, "stage": "resolve_runtime_config"}})
 answer = {"response": os.environ.get("FAKE_ENTRY_ANSWER", "An answer of the stand-in"), "usage": {}, "projection": {}}
+if os.environ.get("FAKE_ENTRY_ANSWER_RAW"):
+    answer["response"] = json.loads(os.environ["FAKE_ENTRY_ANSWER_RAW"])
 if os.environ.get("FAKE_ENTRY_SESSION_RAW"):
     # FAKE_ENTRY_SESSION_RAW is put in place of the identifier as it is written: a number, null, a list; "(absent)" leaves the key out
     raw = os.environ["FAKE_ENTRY_SESSION_RAW"]
@@ -838,6 +840,42 @@ class Identifier(RunFixture, unittest.TestCase):
                 document = json.loads(self.run_tool("--prompt", "Which session is this?", "--json").stdout)
                 self.assertEqual((document["sessionId"], document["invalidSessionId"]), (None, None))
 
+    def test_a_lone_surrogate_in_the_session_and_the_answer_is_replaced_without_a_traceback(self):
+        self.env["FAKE_ENTRY_SESSION_RAW"] = r'"\ud800"'
+        self.env["FAKE_ENTRY_ANSWER_RAW"] = r'"\udfff"'
+        log_line("sess_fake", "model.request.completed", {"querySource": "main_turn", "providerId": "account:other", "modelId": "model-x"}, self.logs)
+        result = self.run_tool("--prompt", "Which session is this?")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn(r'sessionId is text with a lone surrogate, "\ud800"', result.stdout)
+        self.assertIn("Served by: %s; the model is not verified" % NOT_AS_TEXT, result.stdout)
+        self.assertTrue(result.stdout.rstrip().endswith("?"), result.stdout)
+        document = json.loads(self.run_tool("--prompt", "Which session is this?", "--json").stdout)
+        self.assertEqual(document["sessionId"], None)
+        self.assertEqual(document["invalidSessionId"], r'text with a lone surrogate, "\ud800"')
+        self.assertEqual(document["response"], "?")
+        self.assertIsNone(document["served"])
+
+    def test_a_lone_surrogate_in_resume_and_continue_does_not_stop_the_run(self):
+        self.store_selection(GLOBAL)
+        result, error = self.run_in_process("--prompt", "Go on.", "--resume", "\ud800")
+        self.assertEqual(error.code, 4)
+        self.assertIn("--resume must be usable UTF-8", str(error))
+        self.assertFalse(os.path.exists(self.record), "the entry was started for an invalid --resume")
+        self.env["FAKE_ENTRY_SESSION_RAW"] = r'"\ud800"'
+        result, error = self.run_in_process("--prompt", "Go on.", "--continue")
+        self.assertIsNone(error, error)
+        self.assertEqual(result["invalidSessionId"], r'text with a lone surrogate, "\ud800"')
+        self.assertIsNone(result["served"])
+
+    def test_a_lone_surrogate_in_the_report_is_replaced_in_json_and_text_modes(self):
+        self.env["FAKE_ENTRY_ANSWER_RAW"] = r'"\udfff"'
+        result = self.run_tool("--prompt", "Which encoding is this?")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.rstrip().endswith("?"), result.stdout)
+        document = json.loads(self.run_tool("--prompt", "Which encoding is this?", "--json").stdout)
+        self.assertEqual(document["response"], "?")
+
 
 class Storage(unittest.TestCase):
     def setUp(self):
@@ -906,6 +944,9 @@ class Storage(unittest.TestCase):
         finally:
             headless.sqlite3 = real
 
+    def test_a_lone_surrogate_in_a_storage_lookup_is_named_and_raises_nothing(self):
+        self.assertEqual(headless.stored_selection(self.store, "\ud800"), (None, "the session storage of the application cannot be read"))
+
 
 class Limits(RunFixture, unittest.TestCase):
     def test_a_slow_entry_is_ended_by_the_timeout_with_code_7(self):
@@ -949,6 +990,27 @@ class Limits(RunFixture, unittest.TestCase):
         result = self.run_tool("--prompt", "x", "--timeout", "0")  # the argument is refused before the settings are read
         self.assertEqual(result.returncode, 4, result.stderr)
         self.assertNotIn("does not hold JSON", result.stderr)
+
+    def test_the_streams_use_utf8_and_replacement_before_the_arguments_are_read(self):
+        write(self.settings, json.dumps(self.chosen))
+        code = ("import sys; sys.path.insert(0, %r); import headless; "
+                "print(headless.main(['select', '--cwd', %r, '--settings', %r])); "
+                "print(sys.stdout.errors); print(sys.stderr.errors)" % (os.path.dirname(TOOL), self.cwd, self.settings))
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", env=self.env, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip().splitlines()[-3:], ["0", "replace", "replace"], done.stdout)
+
+    def test_the_timeout_at_the_clock_boundary_is_accepted_and_a_greater_one_is_refused_before_the_entry_starts(self):
+        result = self.run_tool("--prompt", "Take your time.", "--timeout", "2147483")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        os.remove(self.record)
+        for value in ("2147484", "100000000000000000000"):
+            result = self.run_tool("--prompt", "Take your time.", "--timeout", value, raw="{not json")
+            self.assertEqual(result.returncode, 4, value)
+            self.assertIn("name no more than 2147483 seconds", result.stderr)
+            self.assertNotIn("OverflowError", result.stderr)
+            self.assertNotIn("does not hold JSON", result.stderr)
+            self.assertFalse(os.path.exists(self.record), "the entry was started for --timeout %s" % value)
 
     def test_an_outer_limit_longer_than_the_timeout_gets_the_code_of_the_tool(self):
         self.env["FAKE_ENTRY_SLEEP"] = "20"
